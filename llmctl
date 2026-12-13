@@ -766,10 +766,24 @@ def _select_nodes(target_name):
 
 
 def cmd_models_pull(args):
-    subprocess.run(
-        [sys.executable, os.path.join(cluster.BASE_DIR, "pull_model.py"), args.target, args.model],
-        check=False,
-    )
+    nodes = _select_nodes(args.target)
+    payload = json.dumps({"name": args.model, "stream": False}).encode("utf-8")
+    for n in nodes:
+        ip = cluster.resolve_ip(n)
+        if not ip:
+            print(f"[-] {n['name']}: apagado o no accesible.")
+            continue
+        print(f"[*] Iniciando descarga de '{args.model}' en {n['name']} ({ip})...")
+        req = urllib.request.Request(
+            f"http://{ip}:11434/api/pull",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=3600):
+                print(f"[+] {n['name']}: descarga completada con éxito.")
+        except Exception as e:
+            print(f"[!] {n['name']}: error al descargar ({e})")
     cluster.sync_nodes(wake_offline=False, quiet=False)
 
 

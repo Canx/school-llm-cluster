@@ -171,7 +171,5 @@ Ejecuta `git pull` seguido de `docker compose pull && docker compose up -d`. Tus
 ├── config.example.yaml     # Configuración base de LiteLLM (least-busy + Prometheus)
 ├── update_nodes_ip.py      # Motor de descubrimiento LAN y sincronización en caliente
 ├── distribute_model.py     # Replicación de modelos por LAN Gigabit (1 descarga de Internet)
-├── setup_ollama_nodes.py   # Aprovisionamiento masivo sobre nodes.json
-├── pull_model.py           # Descarga remota de modelos vía API Ollama
 └── keep_warm_nodes.py      # Warm-up periódico para evitar cargas en frío
 ```

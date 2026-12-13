@@ -59,8 +59,8 @@ Muchos centros ya tienen decenas de ordenadores con 16, 32 o 64 GB de RAM (o alg
 
 ### Paso 1. Instalar el servidor central
 ```bash
-git clone https://github.com/Canx/llm-server.git
-cd llm-server
+git clone https://github.com/Canx/school-llm-cluster.git
+cd school-llm-cluster
 ./install.sh
 ```
 El instalador genera automáticamente contraseñas seguras en `.env`, crea los ficheros base, levanta los 3 contenedores (`litellm-db`, `litellm` y `node-sync`) y te ofrece escanear la red.

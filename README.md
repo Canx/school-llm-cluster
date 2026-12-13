@@ -1,4 +1,4 @@
-# IA Local para Centros Educativos (LiteLLM + Clúster Ollama)
+# school-llm-cluster — IA Local para Centros Educativos (LiteLLM + Ollama)
 
 Solución lista para desplegar en un servidor del centro que convierte los ordenadores disponibles de aulas, departamentos o seminarios en un **servicio de Inteligencia Artificial privado, gratuito y centralizado**, compatible con la API estándar de OpenAI.
 

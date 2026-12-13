@@ -308,6 +308,12 @@ def _inspect_candidate_ssh(paramiko, ip, username, password):
         probe_cmd = (
             "echo HOST=$(hostname); "
             "echo RAM=$(awk '/MemTotal/ {printf \"%.0f\", $2/1024/1024}' /proc/meminfo); "
+            "echo CORES=$(nproc 2>/dev/null || echo 0); "
+            "if grep -q 'avx512' /proc/cpuinfo 2>/dev/null; then echo SIMD=AVX512; "
+            "elif grep -q 'avx2' /proc/cpuinfo 2>/dev/null; then echo SIMD=AVX2; "
+            "elif grep -q 'avx' /proc/cpuinfo 2>/dev/null; then echo SIMD=AVX; "
+            "else echo SIMD=BASE; fi; "
+            "echo RAM_BW=$(python3 -c 'import time; n=64*1024*1024; a=bytearray(n); b=bytearray(n); b[:]=a; t=time.perf_counter(); [b.__setitem__(slice(None), a) for _ in range(4)]; dt=time.perf_counter()-t; print(f\"{(n*2*4)/(1024**3)/dt:.1f}\")' 2>/dev/null || echo 0); "
             "echo OLLAMA=$(command -v ollama >/dev/null 2>&1 && echo YES || echo NO); "
             "if command -v nvidia-smi >/dev/null 2>&1; then "
             "  echo GPU_TYPE=NVIDIA; "
@@ -321,12 +327,23 @@ def _inspect_candidate_ssh(paramiko, ip, username, password):
             "  echo GPU_INFO=\"$GPU_LINE\"; "
             "fi"
         )
-        _, stdout, _ = client.exec_command(probe_cmd, timeout=8)
+        _, stdout, _ = client.exec_command(probe_cmd, timeout=12)
         raw = stdout.read().decode("utf-8", errors="ignore")
     finally:
         client.close()
 
-    info = {"ip": ip, "ok": True, "host": ip, "ram_gb": 0, "ollama": False, "gpu_type": "CPU", "gpu_info": "-"}
+    info = {
+        "ip": ip,
+        "ok": True,
+        "host": ip,
+        "ram_gb": 0,
+        "cores": 0,
+        "simd": "BASE",
+        "ram_bw": 0.0,
+        "ollama": False,
+        "gpu_type": "CPU",
+        "gpu_info": "-",
+    }
     for line in raw.splitlines():
         if "=" not in line:
             continue
@@ -336,15 +353,23 @@ def _inspect_candidate_ssh(paramiko, ip, username, password):
             info["host"] = v
         elif k == "RAM" and v.isdigit():
             info["ram_gb"] = int(v)
+        elif k == "CORES" and v.isdigit():
+            info["cores"] = int(v)
+        elif k == "SIMD" and v:
+            info["simd"] = v
+        elif k == "RAM_BW":
+            try:
+                info["ram_bw"] = float(v)
+            except ValueError:
+                pass
         elif k == "OLLAMA":
             info["ollama"] = (v == "YES")
         elif k == "GPU_TYPE" and v:
             info["gpu_type"] = v
         elif k == "GPU_INFO" and v:
-            # Limpiar prefijo PCI tipo "03:00.0 VGA compatible controller: "
             if ": " in v:
                 v = v.split(": ", 1)[1]
-            info["gpu_info"] = v[:40]
+            info["gpu_info"] = v[:36]
     return info
 
 
@@ -428,15 +453,25 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull):
     return False
 
 
-def _classify_tier(ram_gb, gpu_type):
-    """Clasifica el equipo por gama de modelos Ollama recomendados."""
-    if gpu_type == "NVIDIA" or ram_gb >= 48 * 0.9:
-        return "ALTO (27B-35B)"
-    if ram_gb >= 24 * 0.9:
-        return "MEDIO (12B-14B)"
-    if ram_gb >= 12 * 0.9:
-        return "LIGERO (4B-8B)"
-    return "RAM BAJA"
+def _classify_tier(ram_gb, gpu_type, simd="BASE", ram_bw=0.0):
+    """Clasifica el equipo distinguiendo GPU acelerada (NVIDIA/AMD) vs solo CPU (Intel/CPU)."""
+    if gpu_type == "NVIDIA":
+        return "ALTO (GPU NVIDIA)"
+    if gpu_type == "AMD":
+        if ram_gb >= 48 * 0.9:
+            return "ALTO (27B-35B)"
+        if ram_gb >= 24 * 0.9:
+            return "MEDIO (12B-14B)"
+        if ram_gb >= 12 * 0.9:
+            return "LIGERO (4B-8B)"
+        return "RAM BAJA"
+
+    # Intel iGPU / CPU-only: Ollama infiere en CPU, limitado por RAM BW y SIMD
+    if ram_gb < 12 * 0.9:
+        return "RAM BAJA"
+    if simd in ("AVX2", "AVX512") and ram_bw >= 20.0 and ram_gb >= 16 * 0.9:
+        return "CPU MEDIO (7B-8B)"
+    return "CPU LIGERO (3B-4B)"
 
 
 def cmd_nodes_scan_candidates(args):
@@ -483,18 +518,26 @@ def cmd_nodes_scan_candidates(args):
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(ssh_ips))) as ex:
         results = list(ex.map(lambda ip: _inspect_candidate_ssh(paramiko, ip, username, password), ssh_ips))
 
-    header = f"{'IP':<16} {'HOSTNAME':<16} {'RAM':<7} {'GPU':<7} {'OLLAMA':<7} {'GAMA':<16} {'ESTADO':<13} {'DETALLE GPU'}"
+    header = (
+        f"{'IP':<16} {'HOSTNAME':<15} {'RAM':<6} {'RAM BW':<10} {'CPU':<11} "
+        f"{'GPU':<7} {'OLLAMA':<7} {'GAMA':<19} {'ESTADO'}"
+    )
     print("\n" + header)
     print("-" * len(header))
 
     aptos = []
     for r in results:
         if not r["ok"]:
-            print(f"{r['ip']:<16} {'-':<16} {'-':<7} {'-':<7} {'-':<7} {'-':<16} {'SIN ACCESO':<13} -")
+            print(
+                f"{r['ip']:<16} {'-':<15} {'-':<6} {'-':<10} {'-':<11} "
+                f"{'-':<7} {'-':<7} {'-':<19} SIN ACCESO"
+            )
             continue
-        ram_str = f"{r['ram_gb']} GB"
+        ram_str = f"{r['ram_gb']}G"
+        bw_str = f"{r['ram_bw']:.1f} GB/s" if r["ram_bw"] > 0 else "-"
+        cpu_str = f"{r['cores']}c {r['simd']}"
         ol_str = "Sí" if r["ollama"] else "No"
-        gama = _classify_tier(r["ram_gb"], r["gpu_type"])
+        gama = _classify_tier(r["ram_gb"], r["gpu_type"], r["simd"], r["ram_bw"])
         meets_hw = (r["ram_gb"] >= args.min_ram * 0.9) or (r["gpu_type"] == "NVIDIA")
         if r["ollama"]:
             estado = "YA INSTALADO"
@@ -504,8 +547,8 @@ def cmd_nodes_scan_candidates(args):
         else:
             estado = "RAM BAJA"
         print(
-            f"{r['ip']:<16} {r['host'][:15]:<16} {ram_str:<7} {r['gpu_type']:<7} "
-            f"{ol_str:<7} {gama:<16} {estado:<13} {r['gpu_info']}"
+            f"{r['ip']:<16} {r['host'][:14]:<15} {ram_str:<6} {bw_str:<10} {cpu_str:<11} "
+            f"{r['gpu_type']:<7} {ol_str:<7} {gama:<19} {estado}"
         )
 
     if aptos:

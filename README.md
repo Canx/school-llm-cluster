@@ -15,8 +15,9 @@ Servidor proxy compatible con la **API de OpenAI** basado en [LiteLLM](https://d
   - Añade y elimina deployments en LiteLLM en tiempo real mediante la API (`/model/new` y `/model/delete`, con `STORE_MODEL_IN_DB=True`), **sin reiniciar el contenedor ni cortar sesiones activas** y respetando cualquier modelo añadido manualmente desde `/ui`.
   - Sin dependencias externas: solo requiere `python3` de la biblioteca estándar.
 - **Detección e instalación en nodos potenciales (`scan-candidates` y `provision`)**:
-  - `./llmctl nodes scan-candidates` escanea equipos por SSH en la LAN, inspecciona RAM y GPU (NVIDIA / AMD / Intel) y marca los equipos **APTOS** que aún no tienen Ollama.
-  - `./llmctl nodes provision <ip...>` instala Ollama, detecta automáticamente si necesita Vulkan (AMD) o no (NVIDIA/CPU), configura `systemd`, los añade a `nodes.json` y sincroniza LiteLLM en caliente.
+  - `./llmctl nodes scan-candidates` escanea equipos por SSH en la LAN, inspecciona RAM y GPU (NVIDIA / AMD / Intel) y clasifica cada equipo por gama (**ALTO** 27B–35B, **MEDIO** 12B–14B, **LIGERO** 4B–8B).
+  - `./llmctl nodes provision <ip...> [--model ...]` instala Ollama, detecta automáticamente si necesita Vulkan (AMD) o no (NVIDIA/Intel/CPU), configura `systemd`, los añade a `nodes.json` y sincroniza LiteLLM en caliente.
+- **Soporte multimodelo para hardware mixto**: puedes exponer modelos grandes en nodos potentes (`qwen4`) y modelos ligeros en PCs de 16–32 GB (`qwen-lite`) con `./llmctl models add`.
 - **CLI unificado (`./llmctl`)**: consulta estado en vivo (`status`), añade/quita nodos (`nodes`), cambia el modelo activo (`models use`), distribuye por LAN (`models distribute`) o borra modelos antiguos en todos los PCs (`models rm`).
 - **Balanceo inteligente**: estrategia `least-busy` con `cooldown_time: 30` y reintentos automáticos entre nodos.
 - **Métricas Prometheus (`/metrics/`)**: listo para monitorizar peticiones en curso (`litellm_in_flight_requests`) y estado de cada nodo (`litellm_deployment_state`).
@@ -119,13 +120,15 @@ curl -H "Authorization: Bearer <MASTER_KEY>" http://localhost:4000/model/info
 ./llmctl nodes add aula2-pc1 --mdns aula2-pc1.local --mac aa:bb:cc:dd:ee:ff
 ./llmctl nodes rm aula2-pc1
 
-# Gestionar modelos del clúster
+# Gestionar modelos del clúster (soporta varios perfiles para nodos grandes y ligeros)
 ./llmctl models list
 ./llmctl models use qwen4 qwen4:latest qwen4:35b-a3b   # exponer solo qwen4
-./llmctl models use --all                             # exponer todos los modelos
-./llmctl models distribute qwen4:latest               # descargar 1 vez y replicar por LAN
-./llmctl models pull all qwen4:latest                 # descargar vía API Ollama
-./llmctl models rm all qwen3.6:latest                 # liberar disco borrando modelos antiguos
+./llmctl models add qwen-lite qwen3:8b qwen2.5:7b      # añadir perfil ligero para nodos de 16-32 GB
+./llmctl models drop qwen-lite                         # retirar perfil sin borrarlo de Ollama
+./llmctl models use --all                              # exponer todos los modelos instalados
+./llmctl models distribute qwen4:latest                # descargar 1 vez y replicar por LAN
+./llmctl models pull all qwen4:latest                  # descargar vía API Ollama
+./llmctl models rm all qwen3.6:latest                  # liberar disco borrando modelos antiguos
 
 # Mantener el modelo cargado en RAM/VRAM
 ./llmctl warm --daemon

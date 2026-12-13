@@ -70,6 +70,45 @@ LITELLM_MASTER_KEY = os.environ.get("LITELLM_MASTER_KEY", "").strip()
 MODEL_NAME = os.environ.get("MODEL_NAME", "qwen4").strip()
 _raw_targets = os.environ.get("OLLAMA_TARGET_MODELS", "").strip()
 OLLAMA_TARGET_MODELS = [m.strip() for m in _raw_targets.split(",") if m.strip()]
+_raw_allowed = os.environ.get("ALLOWED_MODELS", "").strip()
+
+
+def parse_allowed_models(raw_allowed, fallback_name="", fallback_targets=None):
+    """
+    Parsea ALLOWED_MODELS con formato:
+      public1=tag1|tag2, public2=tag3
+    Si está vacío, usa fallback_name + fallback_targets por compatibilidad.
+    Devuelve una lista de tuplas [(public_name, [tag1, tag2, ...]), ...].
+    """
+    specs = []
+    if raw_allowed:
+        for item in raw_allowed.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if "=" in item:
+                pub, rhs = item.split("=", 1)
+                pub = pub.strip()
+                tags = [t.strip() for t in rhs.split("|") if t.strip()]
+            else:
+                pub = item
+                tags = [item] if ":" in item else [f"{item}:latest", item]
+            if pub and tags:
+                specs.append((pub, tags))
+        return specs
+
+    if fallback_targets:
+        pub = fallback_name or fallback_targets[0]
+        specs.append((pub, list(fallback_targets)))
+    return specs
+
+
+def format_allowed_models(specs):
+    """Serializa [(public_name, [tags...])] al formato de ALLOWED_MODELS en .env."""
+    return ",".join(f"{pub}={'|'.join(tags)}" for pub, tags in specs)
+
+
+MODEL_SPECS = parse_allowed_models(_raw_allowed, MODEL_NAME, OLLAMA_TARGET_MODELS)
 CONTEXT_LENGTH = int(os.environ.get("CONTEXT_LENGTH", "131072"))
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "16384"))
 REQUEST_TIMEOUT = int(os.environ.get("REQUEST_TIMEOUT", "600"))
@@ -336,9 +375,10 @@ def merge_discovered_nodes(discovered, path=NODES_FILE):
     return added, updated
 
 
-def resolve_node_ollama_model(node_models):
-    """Devuelve el nombre exacto del modelo objetivo instalado en el nodo, o None."""
-    for candidate in OLLAMA_TARGET_MODELS:
+def resolve_node_ollama_model(node_models, candidate_tags=None):
+    """Devuelve el nombre exacto del primer tag candidato instalado en el nodo, o None."""
+    tags = candidate_tags if candidate_tags is not None else OLLAMA_TARGET_MODELS
+    for candidate in tags:
         if candidate in node_models:
             return candidate
     return None
@@ -365,27 +405,29 @@ def build_desired_deployments(active_nodes):
     """Construye el diccionario {deployment_id: payload} deseado a partir de los nodos activos."""
     desired = {}
 
-    if OLLAMA_TARGET_MODELS:
+    if MODEL_SPECS:
         for node in active_nodes:
-            ollama_model = resolve_node_ollama_model(node.get("models", []))
-            if not ollama_model:
-                continue
-            dep_id = f"{MANAGED_ID_PREFIX}{node['name']}::{MODEL_NAME}"
-            desired[dep_id] = {
-                "model_name": MODEL_NAME,
-                "litellm_params": {
-                    "model": f"openai/{ollama_model}",
-                    "api_base": f"http://{node['ip']}:11434/v1",
-                    "api_key": "ollama",
-                    "timeout": REQUEST_TIMEOUT,
-                },
-                "model_info": {
-                    "id": dep_id,
-                    "max_input_tokens": CONTEXT_LENGTH,
-                    "max_output_tokens": MAX_OUTPUT_TOKENS,
-                    "max_tokens": MAX_OUTPUT_TOKENS,
-                },
-            }
+            node_models = node.get("models", [])
+            for pub_name, candidate_tags in MODEL_SPECS:
+                ollama_model = resolve_node_ollama_model(node_models, candidate_tags)
+                if not ollama_model:
+                    continue
+                dep_id = f"{MANAGED_ID_PREFIX}{node['name']}::{pub_name}"
+                desired[dep_id] = {
+                    "model_name": pub_name,
+                    "litellm_params": {
+                        "model": f"openai/{ollama_model}",
+                        "api_base": f"http://{node['ip']}:11434/v1",
+                        "api_key": "ollama",
+                        "timeout": REQUEST_TIMEOUT,
+                    },
+                    "model_info": {
+                        "id": dep_id,
+                        "max_input_tokens": CONTEXT_LENGTH,
+                        "max_output_tokens": MAX_OUTPUT_TOKENS,
+                        "max_tokens": MAX_OUTPUT_TOKENS,
+                    },
+                }
     else:
         for node in active_nodes:
             for model_name in sorted(node.get("models", [])):

@@ -14,6 +14,8 @@ Ejemplos:
   ./llmctl nodes rm aula2-pc1
   ./llmctl models list
   ./llmctl models use qwen4 qwen4:latest qwen4:35b-a3b
+  ./llmctl models add qwen-lite qwen3:8b qwen2.5:7b
+  ./llmctl models drop qwen-lite
   ./llmctl models use --all
   ./llmctl models pull all qwen4:latest
   ./llmctl models distribute qwen4:latest
@@ -426,6 +428,17 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull):
     return False
 
 
+def _classify_tier(ram_gb, gpu_type):
+    """Clasifica el equipo por gama de modelos Ollama recomendados."""
+    if gpu_type == "NVIDIA" or ram_gb >= 48 * 0.9:
+        return "ALTO (27B-35B)"
+    if ram_gb >= 24 * 0.9:
+        return "MEDIO (12B-14B)"
+    if ram_gb >= 12 * 0.9:
+        return "LIGERO (4B-8B)"
+    return "RAM BAJA"
+
+
 def cmd_nodes_scan_candidates(args):
     paramiko = _require_paramiko()
     auto_subnets, local_ips = cluster.detect_local_subnets()
@@ -470,17 +483,18 @@ def cmd_nodes_scan_candidates(args):
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(ssh_ips))) as ex:
         results = list(ex.map(lambda ip: _inspect_candidate_ssh(paramiko, ip, username, password), ssh_ips))
 
-    header = f"{'IP':<16} {'HOSTNAME':<18} {'RAM':<8} {'GPU':<7} {'OLLAMA':<8} {'ESTADO':<14} {'DETALLE GPU'}"
+    header = f"{'IP':<16} {'HOSTNAME':<16} {'RAM':<7} {'GPU':<7} {'OLLAMA':<7} {'GAMA':<16} {'ESTADO':<13} {'DETALLE GPU'}"
     print("\n" + header)
     print("-" * len(header))
 
     aptos = []
     for r in results:
         if not r["ok"]:
-            print(f"{r['ip']:<16} {'-':<18} {'-':<8} {'-':<7} {'-':<8} {'SIN ACCESO':<14} -")
+            print(f"{r['ip']:<16} {'-':<16} {'-':<7} {'-':<7} {'-':<7} {'-':<16} {'SIN ACCESO':<13} -")
             continue
         ram_str = f"{r['ram_gb']} GB"
         ol_str = "Sí" if r["ollama"] else "No"
+        gama = _classify_tier(r["ram_gb"], r["gpu_type"])
         meets_hw = (r["ram_gb"] >= args.min_ram * 0.9) or (r["gpu_type"] == "NVIDIA")
         if r["ollama"]:
             estado = "YA INSTALADO"
@@ -490,8 +504,8 @@ def cmd_nodes_scan_candidates(args):
         else:
             estado = "RAM BAJA"
         print(
-            f"{r['ip']:<16} {r['host'][:17]:<18} {ram_str:<8} {r['gpu_type']:<7} "
-            f"{ol_str:<8} {estado:<14} {r['gpu_info']}"
+            f"{r['ip']:<16} {r['host'][:15]:<16} {ram_str:<7} {r['gpu_type']:<7} "
+            f"{ol_str:<7} {gama:<16} {estado:<13} {r['gpu_info']}"
         )
 
     if aptos:
@@ -499,13 +513,14 @@ def cmd_nodes_scan_candidates(args):
         print(f"\n[+] {len(aptos)} equipo(s) APTO(s) sin Ollama (>= {args.min_ram} GB RAM o GPU NVIDIA): {ips_str}")
         if args.provision:
             default_model = None if args.no_pull else (
-                args.model or (cluster.OLLAMA_TARGET_MODELS[0] if cluster.OLLAMA_TARGET_MODELS else cluster.MODEL_NAME)
+                args.model or (cluster.MODEL_SPECS[0][1][0] if cluster.MODEL_SPECS else cluster.MODEL_NAME)
             )
             for a in aptos:
                 _provision_single_host(paramiko, a["ip"], username, password, default_model)
             cluster.sync_nodes(wake_offline=False, quiet=False)
         else:
-            print(f"[*] Para instalar Ollama en ellos ejecuta:\n    ./llmctl nodes provision {ips_str}")
+            print("[*] Para instalar Ollama en ellos elige el modelo según su gama, por ejemplo:")
+            print(f"    ./llmctl nodes provision {ips_str} --model qwen3:8b")
     else:
         print(f"\n[*] No se encontraron equipos nuevos aptos (>= {args.min_ram} GB RAM o GPU NVIDIA).")
 
@@ -542,8 +557,10 @@ def cmd_nodes_provision(args):
 
 
 def cmd_models_list(_args):
-    if cluster.OLLAMA_TARGET_MODELS:
-        print(f"Modo filtrado (.env): MODEL_NAME={cluster.MODEL_NAME} -> Ollama tags: {', '.join(cluster.OLLAMA_TARGET_MODELS)}")
+    if cluster.MODEL_SPECS:
+        print("Modelos permitidos (.env):")
+        for pub, tags in cluster.MODEL_SPECS:
+            print(f"  - {pub} <- {', '.join(tags)}")
     else:
         print("Modo automático (.env): exponiendo todos los modelos instalados en los nodos activos.")
     print("")
@@ -562,20 +579,56 @@ def cmd_models_list(_args):
 
 def cmd_models_use(args):
     if args.all:
-        _update_env_vars({"OLLAMA_TARGET_MODELS": ""})
+        _update_env_vars({"ALLOWED_MODELS": "", "OLLAMA_TARGET_MODELS": ""})
         print("[+] .env actualizado: modo automático (se expondrán todos los modelos de los nodos activos).")
     else:
         if not args.model_name:
             print("[!] Indica un nombre de modelo o usa --all.")
             sys.exit(1)
-        tags = args.ollama_tags if args.ollama_tags else [f"{args.model_name}:latest", args.model_name]
+        tags = args.ollama_tags if args.ollama_tags else (
+            [args.model_name] if ":" in args.model_name else [f"{args.model_name}:latest", args.model_name]
+        )
+        specs = [(args.model_name, tags)]
         _update_env_vars({
+            "ALLOWED_MODELS": cluster.format_allowed_models(specs),
             "MODEL_NAME": args.model_name,
             "OLLAMA_TARGET_MODELS": ",".join(tags),
         })
-        print(f"[+] .env actualizado: MODEL_NAME={args.model_name}, OLLAMA_TARGET_MODELS={','.join(tags)}")
+        print(f"[+] .env actualizado: solo '{args.model_name}' <- {', '.join(tags)}")
 
-    # Re-ejecutar update_nodes_ip.py en subproceso limpio para recargar .env
+    subprocess.run([sys.executable, os.path.join(cluster.BASE_DIR, "update_nodes_ip.py")], check=False)
+
+
+def cmd_models_add(args):
+    tags = args.ollama_tags if args.ollama_tags else (
+        [args.model_name] if ":" in args.model_name else [f"{args.model_name}:latest", args.model_name]
+    )
+    specs = list(cluster.MODEL_SPECS)
+    updated = False
+    for idx, (pub, _) in enumerate(specs):
+        if pub == args.model_name:
+            specs[idx] = (args.model_name, tags)
+            updated = True
+            break
+    if not updated:
+        specs.append((args.model_name, tags))
+
+    _update_env_vars({"ALLOWED_MODELS": cluster.format_allowed_models(specs)})
+    action = "actualizado" if updated else "añadido"
+    print(f"[+] Modelo '{args.model_name}' ({', '.join(tags)}) {action} en ALLOWED_MODELS.")
+    subprocess.run([sys.executable, os.path.join(cluster.BASE_DIR, "update_nodes_ip.py")], check=False)
+
+
+def cmd_models_drop(args):
+    specs = [s for s in cluster.MODEL_SPECS if s[0] != args.model_name]
+    if len(specs) == len(cluster.MODEL_SPECS):
+        print(f"[!] Modelo '{args.model_name}' no está en ALLOWED_MODELS.")
+        sys.exit(1)
+    updates = {"ALLOWED_MODELS": cluster.format_allowed_models(specs)}
+    if not specs:
+        updates["OLLAMA_TARGET_MODELS"] = ""
+    _update_env_vars(updates)
+    print(f"[+] Modelo '{args.model_name}' retirado de ALLOWED_MODELS.")
     subprocess.run([sys.executable, os.path.join(cluster.BASE_DIR, "update_nodes_ip.py")], check=False)
 
 
@@ -683,7 +736,7 @@ def build_parser():
 
     sp_nsc = sub_nodes.add_parser("scan-candidates", help="Escanea equipos por SSH para detectar candidatos aptos para Ollama")
     sp_nsc.add_argument("--subnet", help="Subred(es) CIDR separadas por coma (por defecto autodetectadas)")
-    sp_nsc.add_argument("--min-ram", type=int, default=32, help="RAM mínima en GB para marcar como APTO (por defecto: 32)")
+    sp_nsc.add_argument("--min-ram", type=int, default=12, help="RAM mínima en GB para marcar como APTO (por defecto: 12)")
     sp_nsc.add_argument("--user", help="Usuario SSH (por defecto SSH_USER de .env)")
     sp_nsc.add_argument("--provision", action="store_true", help="Instalar Ollama automáticamente en los equipos marcados como APTO")
     sp_nsc.add_argument("--model", help="Modelo Ollama a descargar si se usa --provision")
@@ -704,11 +757,20 @@ def build_parser():
     sp_ml = sub_models.add_parser("list", help="Muestra la política de modelos y deployments activos")
     sp_ml.set_defaults(func=cmd_models_list)
 
-    sp_mu = sub_models.add_parser("use", help="Cambia el modelo expuesto por LiteLLM y sincroniza")
+    sp_mu = sub_models.add_parser("use", help="Deja solo un modelo expuesto en LiteLLM (o --all) y sincroniza")
     sp_mu.add_argument("--all", action="store_true", help="Exponer todos los modelos instalados en los nodos")
     sp_mu.add_argument("model_name", nargs="?", help="Nombre público en LiteLLM (ej. qwen4)")
     sp_mu.add_argument("ollama_tags", nargs="*", help="Tags equivalentes en Ollama (ej. qwen4:latest qwen4:35b-a3b)")
     sp_mu.set_defaults(func=cmd_models_use)
+
+    sp_ma = sub_models.add_parser("add", help="Añade un modelo/perfil adicional a ALLOWED_MODELS y sincroniza")
+    sp_ma.add_argument("model_name", help="Nombre público en LiteLLM (ej. qwen-lite)")
+    sp_ma.add_argument("ollama_tags", nargs="*", help="Tags equivalentes en Ollama (ej. qwen3:8b qwen2.5:7b)")
+    sp_ma.set_defaults(func=cmd_models_add)
+
+    sp_mdr = sub_models.add_parser("drop", help="Retira un modelo de ALLOWED_MODELS (sin borrarlo de Ollama) y sincroniza")
+    sp_mdr.add_argument("model_name", help="Nombre público del modelo a retirar")
+    sp_mdr.set_defaults(func=cmd_models_drop)
 
     sp_mp = sub_models.add_parser("pull", help="Descarga un modelo en un nodo o en todos")
     sp_mp.add_argument("target", help="Nombre del nodo o 'all'")

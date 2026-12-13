@@ -32,5 +32,18 @@ services:
       litellm-db:
         condition: service_healthy
 
+  node-sync:
+    image: python:3.12-alpine
+    restart: always
+    network_mode: host
+    working_dir: /app
+    environment:
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./:/app
+    command: ["python3", "/app/update_nodes_ip.py", "--daemon"]
+    depends_on:
+      - litellm
+
 volumes:
   litellm_db_data:

@@ -13,8 +13,12 @@ import concurrent.futures
 import ipaddress
 import json
 import os
+import signal
 import socket
+import struct
 import subprocess
+import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -117,6 +121,8 @@ SSH_USER = os.environ.get("SSH_USER", os.environ.get("USER", "admin")).strip()
 AUTO_DISCOVER = os.environ.get("AUTO_DISCOVER", "false").strip().lower() in ("1", "true", "yes", "on")
 _raw_subnets = os.environ.get("DISCOVER_SUBNET", "").strip()
 DISCOVER_SUBNETS = [s.strip() for s in _raw_subnets.split(",") if s.strip()]
+SYNC_INTERVAL = int(os.environ.get("SYNC_INTERVAL", "120"))
+SYNC_WOL = os.environ.get("SYNC_WOL", "false").strip().lower() in ("1", "true", "yes", "on")
 
 _IGNORED_IFACE_PREFIXES = ("lo", "docker", "br-", "veth", "virbr", "cni", "flannel", "tun", "tap", "wg")
 
@@ -151,8 +157,62 @@ def is_host_alive(ip):
     return False
 
 
+def _mdns_resolve_udp(hostname, timeout=1.5):
+    """Resuelve un nombre .local por mDNS multicast (224.0.0.251:5353) en Python puro."""
+    try:
+        labels = [p.encode("ascii") for p in hostname.rstrip(".").split(".") if p]
+        qname = b"".join(bytes([len(p)]) + p for p in labels) + b"\x00"
+        # Header DNS estándar (ID=0, Flags=0, QDCOUNT=1) + QTYPE=A(1), QCLASS=IN(1)
+        query = struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0) + qname + struct.pack("!HH", 1, 1)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
+            sock.settimeout(timeout)
+            sock.sendto(query, ("224.0.0.251", 5353))
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                sock.settimeout(max(0.1, deadline - time.monotonic()))
+                data, addr = sock.recvfrom(2048)
+                # Buscar el primer registro A (type=1, rdlength=4) en las respuestas
+                if len(data) < 12:
+                    continue
+                ancount = struct.unpack("!H", data[6:8])[0]
+                if ancount == 0:
+                    continue
+                # Devolver IP remitente si responde el propio host, o extraer RDATA del registro A
+                idx = 12
+                qdcount = struct.unpack("!H", data[4:6])[0]
+                for _ in range(qdcount):
+                    while idx < len(data) and data[idx] != 0:
+                        if (data[idx] & 0xC0) == 0xC0:
+                            idx += 2
+                            break
+                        idx += 1 + data[idx]
+                    else:
+                        idx += 1
+                    idx += 4
+                for _ in range(ancount):
+                    if idx >= len(data):
+                        break
+                    while idx < len(data) and data[idx] != 0:
+                        if (data[idx] & 0xC0) == 0xC0:
+                            idx += 2
+                            break
+                        idx += 1 + data[idx]
+                    else:
+                        idx += 1
+                    if idx + 10 > len(data):
+                        break
+                    rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", data[idx:idx + 10])
+                    idx += 10
+                    if rtype == 1 and rdlen == 4 and idx + 4 <= len(data):
+                        return socket.inet_ntoa(data[idx:idx + 4])
+                    idx += rdlen
+    except Exception:
+        pass
+    return None
+
+
 def resolve_ip(node):
-    """Resuelve la IP activa de un nodo por IP fija, mDNS (Avahi) o tabla ARP por MAC."""
+    """Resuelve la IP activa de un nodo por IP fija, mDNS (Avahi o UDP puro) o tabla ARP por MAC."""
     static_ip = node.get("ip")
     if static_ip and is_host_alive(static_ip):
         return static_ip
@@ -170,6 +230,9 @@ def resolve_ip(node):
                     return ip
         except Exception:
             pass
+        ip = _mdns_resolve_udp(mdns)
+        if ip and is_host_alive(ip):
+            return ip
 
     mac = node.get("mac")
     if mac:
@@ -574,7 +637,46 @@ def sync_nodes(wake_offline=True, quiet=False):
 
 
 def main():
-    sync_nodes(wake_offline=True, quiet=False)
+    daemon = "--daemon" in sys.argv
+    wake = SYNC_WOL if "--no-wol" not in sys.argv else False
+    if "--wol" in sys.argv:
+        wake = True
+
+    if not daemon:
+        sync_nodes(wake_offline=wake, quiet=False)
+        return
+
+    stop = False
+
+    def _handle_stop(_signum, _frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
+    print(f"[*] Servicio node-sync iniciado (intervalo={SYNC_INTERVAL}s, WoL={wake}, auto_discover={AUTO_DISCOVER}).", flush=True)
+    # Esperar unos segundos al arranque inicial de LiteLLM si acaban de subir juntos
+    for _ in range(15):
+        if stop:
+            return
+        try:
+            get_litellm_models()
+            break
+        except Exception:
+            time.sleep(2)
+
+    while not stop:
+        try:
+            sync_nodes(wake_offline=wake, quiet=False)
+        except Exception as e:
+            print(f"[!] Error en ciclo de sincronización: {e}", flush=True)
+        sys.stdout.flush()
+        for _ in range(SYNC_INTERVAL):
+            if stop:
+                break
+            time.sleep(1)
+    print("[*] Servicio node-sync detenido.", flush=True)
 
 
 if __name__ == "__main__":

@@ -4,11 +4,11 @@ Servidor proxy compatible con la **API de OpenAI** basado en [LiteLLM](https://d
 
 ## Características principales
 
-- **Instalación en un comando (`./install.sh`)**: genera claves seguras automáticamente, crea los archivos de configuración y levanta Docker Compose.
+- **Instalación en un comando (`./install.sh`)**: genera claves seguras automáticamente, crea los archivos de configuración y levanta todo el stack en Docker Compose (PostgreSQL + LiteLLM + servicio `node-sync`, sin necesidad de `crontab`).
 - **Autodescubrimiento de nodos en LAN (`./llmctl nodes discover`)**:
   - Escanea en paralelo las subredes físicas locales (ignorando bridges Docker) en busca de equipos con Ollama en el puerto `11434`.
   - Verifica `/api/tags`, resuelve automáticamente su hostname `.local` (mDNS) y su dirección MAC (ARP, lista para WoL), y los añade a `nodes.json` con `--add`.
-  - Opcionalmente, activando `AUTO_DISCOVER=true` en `.env`, el `cron` incorpora automáticamente cualquier equipo nuevo del centro en cuanto arranque Ollama.
+  - Opcionalmente, activando `AUTO_DISCOVER=true` en `.env`, el servicio `node-sync` incorpora automáticamente cualquier equipo nuevo del centro en cuanto arranque Ollama.
 - **Sincronización dinámica en caliente (`update_nodes_ip.py`)**:
   - Localiza cada nodo en paralelo por IP fija, mDNS (`.local` vía Avahi) o tabla ARP por MAC.
   - Envía **Wake-on-LAN (WoL)** a los nodos apagados.
@@ -142,7 +142,7 @@ python3 setup_ollama_nodes.py
 ## Estructura del repositorio
 
 ```text
-├── docker-compose.yml      # LiteLLM + PostgreSQL 16 (STORE_MODEL_IN_DB=True, lee .env)
+├── docker-compose.yml      # LiteLLM + PostgreSQL 16 + node-sync (sin crontab)
 ├── install.sh              # Instalador interactivo
 ├── llmctl                  # CLI unificado de gestión de nodos y modelos
 ├── .env.example            # Plantilla de configuración y secretos

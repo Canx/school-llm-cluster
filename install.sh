@@ -67,8 +67,8 @@ else
   echo "[*] config.yaml ya existe; se mantiene sin cambios."
 fi
 
-# 5. Levantar servicios con Docker Compose
-echo "[*] Levantando PostgreSQL y LiteLLM con Docker Compose..."
+# 5. Levantar servicios con Docker Compose (PostgreSQL + LiteLLM + node-sync)
+echo "[*] Levantando PostgreSQL, LiteLLM y node-sync con Docker Compose..."
 docker compose up -d
 
 # 6. Preguntar si se desea autodescubrir nodos Ollama en la red local
@@ -80,23 +80,10 @@ if [ -t 0 ]; then
   fi
 fi
 
-# 7. Preguntar si se desea instalar el cron de descubrimiento cada 5 min
-CRON_LINE="*/5 * * * * /usr/bin/python3 ${BASE_DIR}/update_nodes_ip.py >/tmp/update_nodes_ip.log 2>&1"
-if [ -t 0 ]; then
-  read -r -p "¿Instalar tarea cron cada 5 minutos para sincronizar nodos automáticamente? [S/n] " RESP
-  RESP="${RESP:-S}"
-  if [[ "$RESP" =~ ^[SsYy]$ ]]; then
-    (crontab -l 2>/dev/null | grep -v "update_nodes_ip.py" || true; echo "$CRON_LINE") | crontab -
-    echo "[+] Cron instalado: $CRON_LINE"
-  fi
-else
-  echo "[*] Modo no interactivo: para activar la sincronización automática añade a crontab:"
-  echo "    $CRON_LINE"
-fi
-
 echo ""
 echo "[OK] Instalación completada."
 echo "     API OpenAI: http://localhost:$(grep -E '^LITELLM_PORT=' .env | cut -d= -f2)/v1"
 echo "     Panel Web : http://localhost:$(grep -E '^LITELLM_PORT=' .env | cut -d= -f2)/ui"
 echo "     Métricas  : http://localhost:$(grep -E '^LITELLM_PORT=' .env | cut -d= -f2)/metrics/"
 echo "     Gestión   : ./llmctl status"
+echo "     Logs sync : docker compose logs -f node-sync"

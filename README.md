@@ -5,11 +5,12 @@ Servidor proxy compatible con la **API de OpenAI** basado en [LiteLLM](https://d
 ## Características principales
 
 - **Instalación en un comando (`./install.sh`)**: genera claves seguras automáticamente, crea los archivos de configuración y levanta Docker Compose.
-- **Descubrimiento dinámico de nodos (`update_nodes_ip.py`)**:
-  - Localiza cada nodo por IP fija, mDNS (`.local` vía Avahi) o tabla ARP por MAC.
+- **Sincronización dinámica en caliente (`update_nodes_ip.py`)**:
+  - Localiza cada nodo en paralelo por IP fija, mDNS (`.local` vía Avahi) o tabla ARP por MAC.
   - Envía **Wake-on-LAN (WoL)** a los nodos apagados.
-  - Registra automáticamente los nodos activos en `config.yaml` (y deja `model_list: []` cuando todos están apagados para no mostrar falsos nodos disponibles).
+  - Añade y elimina deployments en LiteLLM en tiempo real mediante la API (`/model/new` y `/model/delete`, con `STORE_MODEL_IN_DB=True`), **sin reiniciar el contenedor ni cortar sesiones activas** y respetando cualquier modelo añadido manualmente desde `/ui`.
   - Sin dependencias externas: solo requiere `python3` de la biblioteca estándar.
+- **CLI unificado (`./llmctl`)**: consulta estado en vivo (`status`), añade/quita nodos (`nodes`), cambia el modelo activo (`models use`), distribuye por LAN (`models distribute`) o borra modelos antiguos en todos los PCs (`models rm`).
 - **Balanceo inteligente**: estrategia `least-busy` con `cooldown_time: 30` y reintentos automáticos entre nodos.
 - **Métricas Prometheus (`/metrics/`)**: listo para monitorizar peticiones en curso (`litellm_in_flight_requests`) y estado de cada nodo (`litellm_deployment_state`).
 - **Herramientas de clúster incluidas**:
@@ -55,10 +56,11 @@ En los nodos de inferencia:
    - Si dejas `OLLAMA_TARGET_MODELS` vacío, LiteLLM expondrá **todos** los modelos instalados en los nodos activos.
    - Si indicas tags (por ejemplo `OLLAMA_TARGET_MODELS=qwen4:latest,qwen4:35b-a3b`), solo se expondrá `MODEL_NAME` (`qwen4`) en los nodos que lo tengan instalado.
 
-4. Ejecuta la primera sincronización manual (o espera a la tarea `cron` cada 5 minutos):
+4. Comprueba el estado y lanza la primera sincronización:
 
    ```bash
-   python3 update_nodes_ip.py
+   ./llmctl sync
+   ./llmctl status
    ```
 
 ---
@@ -82,23 +84,36 @@ curl -H "Authorization: Bearer <MASTER_KEY>" http://localhost:4000/model/info
 
 ---
 
-## Scripts de mantenimiento
+## Uso diario con `llmctl`
 
 ```bash
-# Sincronizar nodos activos con config.yaml y reiniciar LiteLLM si hay cambios
-python3 update_nodes_ip.py
+# Ver tabla en vivo de nodos (ON/OFF, IP, VRAM cargada, modelos) y estado de LiteLLM
+./llmctl status
+
+# Sincronizar nodos activos en caliente (sin reiniciar LiteLLM)
+./llmctl sync
+
+# Despertar nodos por Wake-on-LAN
+./llmctl wake all
+
+# Gestionar nodos en nodes.json
+./llmctl nodes list
+./llmctl nodes add aula2-pc1 --mdns aula2-pc1.local --mac aa:bb:cc:dd:ee:ff
+./llmctl nodes rm aula2-pc1
+
+# Gestionar modelos del clúster
+./llmctl models list
+./llmctl models use qwen4 qwen4:latest qwen4:35b-a3b   # exponer solo qwen4
+./llmctl models use --all                             # exponer todos los modelos
+./llmctl models distribute qwen4:latest               # descargar 1 vez y replicar por LAN
+./llmctl models pull all qwen4:latest                 # descargar vía API Ollama
+./llmctl models rm all qwen3.6:latest                 # liberar disco borrando modelos antiguos
+
+# Mantener el modelo cargado en RAM/VRAM
+./llmctl warm --daemon
 
 # Aprovisionar Ollama + Vulkan + systemd override en los nodos (requiere paramiko)
 python3 setup_ollama_nodes.py
-
-# Descargar un modelo 1 vez de Internet y replicarlo por LAN a todos los nodos activos
-python3 distribute_model.py qwen4:latest
-
-# Descargar un modelo directamente en un nodo o en todos
-python3 pull_model.py all qwen4:latest
-
-# Mantener el modelo cargado en memoria (one-shot o daemon cada 10 min)
-python3 keep_warm_nodes.py --daemon
 ```
 
 ---
@@ -106,12 +121,13 @@ python3 keep_warm_nodes.py --daemon
 ## Estructura del repositorio
 
 ```text
-├── docker-compose.yml      # LiteLLM + PostgreSQL 16 (lee secretos de .env)
+├── docker-compose.yml      # LiteLLM + PostgreSQL 16 (STORE_MODEL_IN_DB=True, lee .env)
 ├── install.sh              # Instalador interactivo
+├── llmctl                  # CLI unificado de gestión de nodos y modelos
 ├── .env.example            # Plantilla de configuración y secretos
 ├── nodes.example.json      # Plantilla de nodos Ollama
 ├── config.example.yaml     # Plantilla base de configuración de LiteLLM
-├── update_nodes_ip.py      # Descubrimiento dinámico de nodos + WoL + sync
+├── update_nodes_ip.py      # Descubrimiento paralelo + WoL + sincronización en caliente
 ├── setup_ollama_nodes.py   # Aprovisionamiento SSH de nodos Ollama
 ├── distribute_model.py     # Replicación de modelos por LAN
 ├── pull_model.py           # Descarga remota de modelos en nodos

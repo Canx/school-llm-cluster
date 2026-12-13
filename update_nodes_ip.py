@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """
-update_nodes_ip.py - Descubre los nodos Ollama activos en la red local (IP estática,
-mDNS/Avahi o tabla ARP por MAC), envía Wake-on-LAN a los apagados y actualiza
-automáticamente model_list en config.yaml, reiniciando LiteLLM solo si hay cambios.
+update_nodes_ip.py - Descubre los nodos Ollama activos en la red local (IP fija,
+mDNS/Avahi o tabla ARP por MAC), envía Wake-on-LAN a los apagados y sincroniza
+los deployments en LiteLLM EN CALIENTE mediante la API (/model/new y /model/delete),
+sin reiniciar el contenedor ni cortar sesiones activas.
 
 Configuración:
-  - .env       (parámetros de modelo, contexto, red y credenciales)
+  - .env       (claves, puerto LiteLLM, modelo objetivo, contexto y red WoL)
   - nodes.json (lista de nodos Ollama del clúster)
 """
+import concurrent.futures
 import json
 import os
 import socket
 import subprocess
+import urllib.error
 import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -20,8 +23,10 @@ NODES_FILE = os.path.join(BASE_DIR, "nodes.json")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.yaml")
 COMPOSE_FILE = os.path.join(BASE_DIR, "docker-compose.yml")
 
+MANAGED_ID_PREFIX = "cluster::"
 
-def load_dotenv(path):
+
+def load_dotenv(path=ENV_FILE):
     """Carga variables KEY=VALUE desde .env sin sobreescribir las ya presentes en el entorno."""
     if not os.path.exists(path):
         return
@@ -36,7 +41,7 @@ def load_dotenv(path):
             os.environ.setdefault(key, val)
 
 
-def load_nodes(path):
+def load_nodes(path=NODES_FILE):
     """Carga la lista de nodos desde nodes.json."""
     if not os.path.exists(path):
         return []
@@ -47,8 +52,19 @@ def load_nodes(path):
     return data
 
 
+def save_nodes(nodes, path=NODES_FILE):
+    """Guarda la lista de nodos en nodes.json con formato legible."""
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(nodes, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
 load_dotenv(ENV_FILE)
 NODES = load_nodes(NODES_FILE)
+
+LITELLM_PORT = int(os.environ.get("LITELLM_PORT", "4000"))
+LITELLM_URL = os.environ.get("LITELLM_URL", f"http://127.0.0.1:{LITELLM_PORT}").rstrip("/")
+LITELLM_MASTER_KEY = os.environ.get("LITELLM_MASTER_KEY", "").strip()
 
 MODEL_NAME = os.environ.get("MODEL_NAME", "qwen4").strip()
 _raw_targets = os.environ.get("OLLAMA_TARGET_MODELS", "").strip()
@@ -135,6 +151,16 @@ def get_ollama_models(ip):
         return None
 
 
+def get_ollama_ps(ip):
+    """Devuelve los modelos actualmente cargados en RAM/VRAM en el nodo Ollama."""
+    try:
+        with urllib.request.urlopen(f"http://{ip}:11434/api/ps", timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return [m.get("name") for m in data.get("models", []) if m.get("name")]
+    except Exception:
+        return []
+
+
 def resolve_node_ollama_model(node_models):
     """Devuelve el nombre exacto del modelo objetivo instalado en el nodo, o None."""
     for candidate in OLLAMA_TARGET_MODELS:
@@ -143,120 +169,188 @@ def resolve_node_ollama_model(node_models):
     return None
 
 
-def _format_deployment_block(model_name, ollama_model, ip, node_name):
-    return (
-        f"  - model_name: {model_name}\n"
-        f"    litellm_params:\n"
-        f"      model: openai/{ollama_model}\n"
-        f"      api_base: http://{ip}:11434/v1 # {node_name}\n"
-        f"      api_key: \"ollama\"\n"
-        f"      timeout: {REQUEST_TIMEOUT}\n"
-        f"    model_info:\n"
-        f"      max_input_tokens: {CONTEXT_LENGTH}\n"
-        f"      max_output_tokens: {MAX_OUTPUT_TOKENS}\n"
-        f"      max_tokens: {MAX_OUTPUT_TOKENS}"
-    )
+def litellm_api(method, path, body=None, timeout=10):
+    """Realiza una llamada HTTP JSON autenticada a la API de administración de LiteLLM."""
+    headers = {"Content-Type": "application/json"}
+    if LITELLM_MASTER_KEY:
+        headers["Authorization"] = f"Bearer {LITELLM_MASTER_KEY}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(f"{LITELLM_URL}{path}", data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
 
 
-def build_model_list_yaml(active_nodes):
-    blocks = []
+def get_litellm_models():
+    """Devuelve la lista de deployments registrados actualmente en LiteLLM."""
+    return litellm_api("GET", "/model/info").get("data", [])
+
+
+def build_desired_deployments(active_nodes):
+    """Construye el diccionario {deployment_id: payload} deseado a partir de los nodos activos."""
+    desired = {}
 
     if OLLAMA_TARGET_MODELS:
-        # Modo filtrado: exponer únicamente MODEL_NAME en nodos que tengan alguno de los tags objetivo
         for node in active_nodes:
             ollama_model = resolve_node_ollama_model(node.get("models", []))
             if not ollama_model:
                 continue
-            blocks.append(
-                _format_deployment_block(MODEL_NAME, ollama_model, node["ip"], node["name"])
-            )
+            dep_id = f"{MANAGED_ID_PREFIX}{node['name']}::{MODEL_NAME}"
+            desired[dep_id] = {
+                "model_name": MODEL_NAME,
+                "litellm_params": {
+                    "model": f"openai/{ollama_model}",
+                    "api_base": f"http://{node['ip']}:11434/v1",
+                    "api_key": "ollama",
+                    "timeout": REQUEST_TIMEOUT,
+                },
+                "model_info": {
+                    "id": dep_id,
+                    "max_input_tokens": CONTEXT_LENGTH,
+                    "max_output_tokens": MAX_OUTPUT_TOKENS,
+                    "max_tokens": MAX_OUTPUT_TOKENS,
+                },
+            }
     else:
-        # Modo automático: exponer todos los modelos instalados en los nodos activos
-        all_models = sorted({m for node in active_nodes for m in node.get("models", [])})
-        for model_name in all_models:
-            for node in active_nodes:
-                if model_name in node.get("models", []):
-                    blocks.append(
-                        _format_deployment_block(model_name, model_name, node["ip"], node["name"])
-                    )
+        for node in active_nodes:
+            for model_name in sorted(node.get("models", [])):
+                dep_id = f"{MANAGED_ID_PREFIX}{node['name']}::{model_name}"
+                desired[dep_id] = {
+                    "model_name": model_name,
+                    "litellm_params": {
+                        "model": f"openai/{model_name}",
+                        "api_base": f"http://{node['ip']}:11434/v1",
+                        "api_key": "ollama",
+                        "timeout": REQUEST_TIMEOUT,
+                    },
+                    "model_info": {
+                        "id": dep_id,
+                        "max_input_tokens": CONTEXT_LENGTH,
+                        "max_output_tokens": MAX_OUTPUT_TOKENS,
+                        "max_tokens": MAX_OUTPUT_TOKENS,
+                    },
+                }
 
-    if not blocks:
-        return "model_list: []"
-
-    return "model_list:\n" + "\n\n".join(blocks)
+    return desired
 
 
-def default_rest_part():
-    return (
-        "router_settings:\n"
-        "  routing_strategy: \"least-busy\"\n"
-        "  num_retries: 3\n"
-        "  allowed_fails: 3\n"
-        "  cooldown_time: 30\n"
-        f"  timeout: {REQUEST_TIMEOUT}\n\n"
-        "general_settings:\n"
-        "  master_key: os.environ/LITELLM_MASTER_KEY\n\n"
-        "litellm_settings:\n"
-        "  drop_params: true\n"
-        "  callbacks: [\"prometheus\"]\n"
-    )
+def probe_node(node, wake_offline=True):
+    """Comprueba un nodo (IP + modelos Ollama) y opcionalmente envía WoL si está apagado."""
+    ip = resolve_ip(node)
+    if not ip:
+        wol_sent = send_wol(node.get("mac")) if wake_offline and node.get("mac") else False
+        return {"node": node, "ip": None, "models": None, "wol_sent": wol_sent}
+    models = get_ollama_models(ip)
+    return {"node": node, "ip": ip, "models": models, "wol_sent": False}
+
+
+def sync_nodes(wake_offline=True, quiet=False):
+    """Descubre nodos activos en paralelo y sincroniza LiteLLM en caliente."""
+    nodes = load_nodes(NODES_FILE)
+    if not nodes:
+        if not quiet:
+            print(f"[!] No hay nodos configurados en {NODES_FILE}. Copia nodes.example.json a nodes.json.")
+        return False
+
+    if not quiet:
+        print(f"[*] Comprobando estado de Ollama en {len(nodes)} nodos...")
+
+    active_nodes = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as ex:
+        results = list(ex.map(lambda n: probe_node(n, wake_offline=wake_offline), nodes))
+
+    for res in results:
+        node = res["node"]
+        ip = res["ip"]
+        models = res["models"]
+        label = node.get("mdns") or node.get("ip") or node.get("mac") or "sin-direccion"
+
+        if not ip:
+            if not quiet:
+                if res["wol_sent"]:
+                    print(f"  -> {node['name']} ({label}): APAGADO -> Magic Packet WoL enviado a {node.get('mac')}")
+                else:
+                    print(f"  -> {node['name']} ({label}): APAGADO")
+            continue
+
+        if models is not None and len(models) > 0:
+            if not quiet:
+                print(f"  -> {node['name']} ({label}): ACTIVO en {ip} (modelos: {', '.join(models)})")
+            active_nodes.append({"name": node["name"], "ip": ip, "models": models})
+        elif models is not None:
+            if not quiet:
+                print(f"  -> {node['name']} ({label}): ACTIVO en {ip} (Ollama activo pero sin modelos instalados)")
+        else:
+            if not quiet:
+                print(f"  -> {node['name']} ({label}): IP {ip} pero Ollama no responde")
+
+    desired = build_desired_deployments(active_nodes)
+
+    try:
+        current_list = get_litellm_models()
+    except Exception as e:
+        print(f"[!] No se pudo consultar LiteLLM en {LITELLM_URL}/model/info: {e}")
+        return False
+
+    current_managed = {}
+    for entry in current_list:
+        dep_id = entry.get("model_info", {}).get("id", "")
+        if dep_id.startswith(MANAGED_ID_PREFIX):
+            current_managed[dep_id] = entry
+
+    to_delete = []
+    to_add = []
+
+    for dep_id, cur in current_managed.items():
+        if dep_id not in desired:
+            to_delete.append(dep_id)
+            continue
+        want = desired[dep_id]
+        cur_params = cur.get("litellm_params", {})
+        want_params = want["litellm_params"]
+        if (
+            cur.get("model_name") != want["model_name"]
+            or cur_params.get("api_base") != want_params["api_base"]
+            or cur_params.get("model") != want_params["model"]
+        ):
+            to_delete.append(dep_id)
+            to_add.append(want)
+
+    for dep_id, want in desired.items():
+        if dep_id not in current_managed:
+            to_add.append(want)
+
+    if not to_delete and not to_add:
+        if not quiet:
+            print(f"[*] LiteLLM ya está sincronizado ({len(desired)} deployments activos, 0 reinicios).")
+        return True
+
+    for dep_id in to_delete:
+        try:
+            litellm_api("POST", "/model/delete", {"id": dep_id})
+            if not quiet:
+                print(f"  [-] Eliminado deployment: {dep_id}")
+        except Exception as e:
+            print(f"  [!] Error eliminando {dep_id}: {e}")
+
+    for payload in to_add:
+        dep_id = payload["model_info"]["id"]
+        try:
+            litellm_api("POST", "/model/new", payload)
+            if not quiet:
+                api_base = payload["litellm_params"]["api_base"]
+                model_ref = payload["litellm_params"]["model"]
+                print(f"  [+] Añadido deployment: {dep_id} -> {model_ref} @ {api_base}")
+        except Exception as e:
+            print(f"  [!] Error añadiendo {dep_id}: {e}")
+
+    if not quiet:
+        print(f"[+] Sincronización en caliente completada ({len(desired)} deployments activos, sin reiniciar LiteLLM).")
+    return True
 
 
 def main():
-    if not NODES:
-        print(f"[!] No hay nodos configurados en {NODES_FILE}. Copia nodes.example.json a nodes.json.")
-        return
-
-    print(f"[*] Comprobando IPs y estado de Ollama en {len(NODES)} nodos...")
-    active_nodes = []
-    for node in NODES:
-        label = node.get("mdns") or node.get("ip") or node.get("mac") or "sin-direccion"
-        ip = resolve_ip(node)
-        if not ip:
-            mac = node.get("mac")
-            if mac:
-                send_wol(mac)
-                print(f"  -> {node['name']} ({label}): APAGADO -> Magic Packet WoL enviado a {mac}")
-            else:
-                print(f"  -> {node['name']} ({label}): APAGADO")
-            continue
-
-        models = get_ollama_models(ip)
-        if models is not None and len(models) > 0:
-            print(f"  -> {node['name']} ({label}): ACTIVO en {ip} (modelos: {', '.join(models)})")
-            active_nodes.append({"name": node["name"], "ip": ip, "models": models})
-        elif models is not None:
-            print(f"  -> {node['name']} ({label}): ACTIVO en {ip} (Ollama activo pero sin modelos instalados)")
-        else:
-            print(f"  -> {node['name']} ({label}): IP {ip} pero Ollama no responde")
-
-    current_content = ""
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            current_content = f.read()
-
-    rest_idx = current_content.find("router_settings:")
-    rest_part = current_content[rest_idx:] if rest_idx != -1 else default_rest_part()
-
-    model_list_yaml = build_model_list_yaml(active_nodes)
-    new_content = model_list_yaml + "\n\n" + rest_part
-
-    if new_content.strip() != current_content.strip():
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            f.write(new_content)
-        if model_list_yaml == "model_list: []":
-            print("[!] Ningún nodo activo disponible para el modelo configurado. config.yaml actualizado con model_list: [].")
-        else:
-            names = [f"{n['name']} ({n['ip']})" for n in active_nodes]
-            print(f"[+] config.yaml actualizado con nodos activos: {names}")
-        subprocess.run(
-            ["docker", "compose", "-f", COMPOSE_FILE, "restart", "litellm"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        print("[+] Contenedor LiteLLM reiniciado con la nueva configuración.")
-    else:
-        print("[*] Todas las IPs y modelos activos ya están sincronizados en config.yaml.")
+    sync_nodes(wake_offline=True, quiet=False)
 
 
 if __name__ == "__main__":

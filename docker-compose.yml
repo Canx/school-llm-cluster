@@ -24,7 +24,7 @@ services:
       LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY must be set in .env}"
       UI_USERNAME: "${UI_USERNAME:-admin}"
       UI_PASSWORD: "${UI_PASSWORD:?UI_PASSWORD must be set in .env}"
-      STORE_MODEL_IN_DB: "False"
+      STORE_MODEL_IN_DB: "True"
     volumes:
       - ./config.yaml:/app/config.yaml
     command: ["--config", "/app/config.yaml", "--port", "4000"]

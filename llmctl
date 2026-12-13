@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""
+llmctl - CLI unificado para gestionar el clúster LiteLLM + Ollama.
+
+Ejemplos:
+  ./llmctl status
+  ./llmctl sync
+  ./llmctl wake all
+  ./llmctl nodes list
+  ./llmctl nodes add aula2-pc1 --mdns aula2-pc1.local --mac aa:bb:cc:dd:ee:ff
+  ./llmctl nodes rm aula2-pc1
+  ./llmctl models list
+  ./llmctl models use qwen4 qwen4:latest qwen4:35b-a3b
+  ./llmctl models use --all
+  ./llmctl models pull all qwen4:latest
+  ./llmctl models distribute qwen4:latest
+  ./llmctl models rm all qwen3.6:latest
+  ./llmctl warm --daemon
+"""
+import argparse
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+import update_nodes_ip as cluster
+
+
+def _update_env_vars(updates):
+    """Actualiza o añade claves en .env preservando comentarios y el resto de líneas."""
+    lines = []
+    if os.path.exists(cluster.ENV_FILE):
+        with open(cluster.ENV_FILE, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+
+    seen = set()
+    new_lines = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in updates:
+                new_lines.append(f"{key}={updates[key]}")
+                seen.add(key)
+                continue
+        new_lines.append(line)
+
+    for key, val in updates.items():
+        if key not in seen:
+            new_lines.append(f"{key}={val}")
+
+    with open(cluster.ENV_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(new_lines) + "\n")
+
+
+def _get_in_flight_requests():
+    """Lee litellm_in_flight_requests de /metrics/ (restando 1 por el propio scrape)."""
+    headers = {}
+    if cluster.LITELLM_MASTER_KEY:
+        headers["Authorization"] = f"Bearer {cluster.LITELLM_MASTER_KEY}"
+    req = urllib.request.Request(f"{cluster.LITELLM_URL}/metrics/", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            for line in resp.read().decode("utf-8", errors="ignore").splitlines():
+                if line.startswith("litellm_in_flight_requests "):
+                    val = float(line.split()[1])
+                    return max(0, int(round(val - 1)))
+    except Exception:
+        return None
+    return None
+
+
+def cmd_status(_args):
+    nodes = cluster.load_nodes()
+    print(f"=== Clúster Ollama ({len(nodes)} nodos configurados) ===")
+
+    if nodes:
+        def inspect(n):
+            res = cluster.probe_node(n, wake_offline=False)
+            loaded = cluster.get_ollama_ps(res["ip"]) if res["ip"] else []
+            res["loaded"] = loaded
+            return res
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as ex:
+            results = list(ex.map(inspect, nodes))
+
+        header = f"{'NODO':<14} {'ESTADO':<10} {'IP':<16} {'CARGADO (VRAM)':<22} {'INSTALADOS'}"
+        print(header)
+        print("-" * len(header))
+        online_count = 0
+        for r in results:
+            name = r["node"]["name"]
+            ip = r["ip"] or "-"
+            if not r["ip"]:
+                state = "OFFLINE"
+                installed = "-"
+                loaded = "-"
+            elif r["models"] is None:
+                state = "NO-OLLAMA"
+                installed = "-"
+                loaded = "-"
+            else:
+                online_count += 1
+                state = "ONLINE"
+                installed = ", ".join(r["models"]) if r["models"] else "(ninguno)"
+                loaded = ", ".join(r["loaded"]) if r["loaded"] else "-"
+            print(f"{name:<14} {state:<10} {ip:<16} {loaded:<22} {installed}")
+        print(f"\nNodos Ollama online: {online_count}/{len(nodes)}")
+    else:
+        print("(No hay nodos en nodes.json)")
+
+    print(f"\n=== LiteLLM ({cluster.LITELLM_URL}) ===")
+    try:
+        deps = cluster.get_litellm_models()
+        in_flight = _get_in_flight_requests()
+        in_flight_str = str(in_flight) if in_flight is not None else "n/d"
+        print(f"Deployments activos: {len(deps)} | Peticiones en curso: {in_flight_str}")
+        for d in deps:
+            dep_id = d.get("model_info", {}).get("id", "?")
+            mname = d.get("model_name", "?")
+            params = d.get("litellm_params", {})
+            print(f"  - {mname} -> {params.get('model')} @ {params.get('api_base')} (id: {dep_id})")
+    except Exception as e:
+        print(f"[!] No se pudo conectar a LiteLLM: {e}")
+
+
+def cmd_sync(args):
+    ok = cluster.sync_nodes(wake_offline=not args.no_wol, quiet=False)
+    sys.exit(0 if ok else 1)
+
+
+def cmd_wake(args):
+    nodes = cluster.load_nodes()
+    target = args.target.lower()
+    matched = nodes if target == "all" else [n for n in nodes if n["name"].lower() == target]
+    if not matched:
+        print(f"[!] Nodo '{args.target}' no encontrado en nodes.json.")
+        sys.exit(1)
+    for n in matched:
+        mac = n.get("mac")
+        if not mac:
+            print(f"[-] {n['name']}: sin dirección MAC configurada.")
+            continue
+        if cluster.send_wol(mac):
+            print(f"[+] {n['name']}: Magic Packet WoL enviado a {mac}")
+        else:
+            print(f"[!] {n['name']}: error enviando WoL a {mac}")
+
+
+def cmd_nodes_list(_args):
+    nodes = cluster.load_nodes()
+    if not nodes:
+        print("(No hay nodos configurados en nodes.json)")
+        return
+    print(f"{'NOMBRE':<14} {'IP FIJA':<16} {'mDNS':<22} {'MAC'}")
+    print("-" * 72)
+    for n in nodes:
+        print(
+            f"{n.get('name', '-'):<14} "
+            f"{(n.get('ip') or '-'):<16} "
+            f"{(n.get('mdns') or '-'):<22} "
+            f"{n.get('mac') or '-'}"
+        )
+
+
+def cmd_nodes_add(args):
+    if not any([args.ip, args.mdns, args.mac]):
+        print("[!] Debes indicar al menos uno de: --ip, --mdns o --mac.")
+        sys.exit(1)
+    nodes = cluster.load_nodes()
+    entry = {"name": args.name}
+    if args.ip:
+        entry["ip"] = args.ip
+    if args.mdns:
+        entry["mdns"] = args.mdns
+    if args.mac:
+        entry["mac"] = args.mac
+
+    updated = False
+    for idx, n in enumerate(nodes):
+        if n["name"].lower() == args.name.lower():
+            nodes[idx] = entry
+            updated = True
+            break
+    if not updated:
+        nodes.append(entry)
+
+    cluster.save_nodes(nodes)
+    action = "actualizado" if updated else "añadido"
+    print(f"[+] Nodo '{args.name}' {action} en nodes.json.")
+
+
+def cmd_nodes_rm(args):
+    nodes = cluster.load_nodes()
+    new_nodes = [n for n in nodes if n["name"].lower() != args.name.lower()]
+    if len(new_nodes) == len(nodes):
+        print(f"[!] Nodo '{args.name}' no encontrado en nodes.json.")
+        sys.exit(1)
+    cluster.save_nodes(new_nodes)
+    print(f"[+] Nodo '{args.name}' eliminado de nodes.json.")
+    cluster.sync_nodes(wake_offline=False, quiet=False)
+
+
+def cmd_models_list(_args):
+    if cluster.OLLAMA_TARGET_MODELS:
+        print(f"Modo filtrado (.env): MODEL_NAME={cluster.MODEL_NAME} -> Ollama tags: {', '.join(cluster.OLLAMA_TARGET_MODELS)}")
+    else:
+        print("Modo automático (.env): exponiendo todos los modelos instalados en los nodos activos.")
+    print("")
+    try:
+        deps = cluster.get_litellm_models()
+        if not deps:
+            print("Deployments activos en LiteLLM: ninguno.")
+            return
+        print(f"Deployments activos en LiteLLM ({len(deps)}):")
+        for d in deps:
+            params = d.get("litellm_params", {})
+            print(f"  - {d.get('model_name')} -> {params.get('model')} @ {params.get('api_base')}")
+    except Exception as e:
+        print(f"[!] Error consultando LiteLLM: {e}")
+
+
+def cmd_models_use(args):
+    if args.all:
+        _update_env_vars({"OLLAMA_TARGET_MODELS": ""})
+        print("[+] .env actualizado: modo automático (se expondrán todos los modelos de los nodos activos).")
+    else:
+        if not args.model_name:
+            print("[!] Indica un nombre de modelo o usa --all.")
+            sys.exit(1)
+        tags = args.ollama_tags if args.ollama_tags else [f"{args.model_name}:latest", args.model_name]
+        _update_env_vars({
+            "MODEL_NAME": args.model_name,
+            "OLLAMA_TARGET_MODELS": ",".join(tags),
+        })
+        print(f"[+] .env actualizado: MODEL_NAME={args.model_name}, OLLAMA_TARGET_MODELS={','.join(tags)}")
+
+    # Re-ejecutar update_nodes_ip.py en subproceso limpio para recargar .env
+    subprocess.run([sys.executable, os.path.join(cluster.BASE_DIR, "update_nodes_ip.py")], check=False)
+
+
+def _select_nodes(target_name):
+    nodes = cluster.load_nodes()
+    if target_name.lower() == "all":
+        return nodes
+    matched = [n for n in nodes if n["name"].lower() == target_name.lower()]
+    if not matched:
+        print(f"[!] Nodo '{target_name}' no encontrado en nodes.json.")
+        sys.exit(1)
+    return matched
+
+
+def cmd_models_pull(args):
+    subprocess.run(
+        [sys.executable, os.path.join(cluster.BASE_DIR, "pull_model.py"), args.target, args.model],
+        check=False,
+    )
+    cluster.sync_nodes(wake_offline=False, quiet=False)
+
+
+def cmd_models_distribute(args):
+    subprocess.run(
+        [sys.executable, os.path.join(cluster.BASE_DIR, "distribute_model.py"), args.model],
+        check=False,
+    )
+
+
+def cmd_models_rm(args):
+    nodes = _select_nodes(args.target)
+    payload = json.dumps({"name": args.model}).encode("utf-8")
+    for n in nodes:
+        ip = cluster.resolve_ip(n)
+        if not ip:
+            print(f"[-] {n['name']}: apagado o no accesible.")
+            continue
+        req = urllib.request.Request(
+            f"http://{ip}:11434/api/delete",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="DELETE",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30):
+                print(f"[+] {n['name']} ({ip}): modelo '{args.model}' eliminado.")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                print(f"[*] {n['name']} ({ip}): no tenía instalado '{args.model}'.")
+            else:
+                print(f"[!] {n['name']} ({ip}): error HTTP {e.code}")
+        except Exception as e:
+            print(f"[!] {n['name']} ({ip}): error ({e})")
+
+    cluster.sync_nodes(wake_offline=False, quiet=False)
+
+
+def cmd_warm(args):
+    cmd = [sys.executable, os.path.join(cluster.BASE_DIR, "keep_warm_nodes.py")]
+    if args.daemon:
+        cmd.append("--daemon")
+    if args.model:
+        cmd.append(args.model)
+    subprocess.run(cmd, check=False)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="llmctl", description="Gestión del clúster LiteLLM + Ollama")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp_status = sub.add_parser("status", help="Muestra el estado en vivo de nodos Ollama y LiteLLM")
+    sp_status.set_defaults(func=cmd_status)
+
+    sp_sync = sub.add_parser("sync", help="Sincroniza nodos activos con LiteLLM en caliente")
+    sp_sync.add_argument("--no-wol", action="store_true", help="No enviar Wake-on-LAN a nodos apagados")
+    sp_sync.set_defaults(func=cmd_sync)
+
+    sp_wake = sub.add_parser("wake", help="Envía Wake-on-LAN a un nodo o a todos")
+    sp_wake.add_argument("target", nargs="?", default="all", help="Nombre del nodo o 'all'")
+    sp_wake.set_defaults(func=cmd_wake)
+
+    # nodes
+    sp_nodes = sub.add_parser("nodes", help="Gestionar nodos en nodes.json")
+    sub_nodes = sp_nodes.add_subparsers(dest="nodes_cmd", required=True)
+
+    sp_nl = sub_nodes.add_parser("list", help="Lista los nodos configurados")
+    sp_nl.set_defaults(func=cmd_nodes_list)
+
+    sp_na = sub_nodes.add_parser("add", help="Añade o actualiza un nodo")
+    sp_na.add_argument("name", help="Nombre corto del nodo (ej. aula1-pc1)")
+    sp_na.add_argument("--ip", help="IP fija del nodo")
+    sp_na.add_argument("--mdns", help="Hostname mDNS (ej. aula1-pc1.local)")
+    sp_na.add_argument("--mac", help="Dirección MAC para ARP/WoL")
+    sp_na.set_defaults(func=cmd_nodes_add)
+
+    sp_nr = sub_nodes.add_parser("rm", help="Elimina un nodo y sincroniza LiteLLM")
+    sp_nr.add_argument("name", help="Nombre del nodo a eliminar")
+    sp_nr.set_defaults(func=cmd_nodes_rm)
+
+    # models
+    sp_models = sub.add_parser("models", help="Gestionar modelos del clúster")
+    sub_models = sp_models.add_subparsers(dest="models_cmd", required=True)
+
+    sp_ml = sub_models.add_parser("list", help="Muestra la política de modelos y deployments activos")
+    sp_ml.set_defaults(func=cmd_models_list)
+
+    sp_mu = sub_models.add_parser("use", help="Cambia el modelo expuesto por LiteLLM y sincroniza")
+    sp_mu.add_argument("--all", action="store_true", help="Exponer todos los modelos instalados en los nodos")
+    sp_mu.add_argument("model_name", nargs="?", help="Nombre público en LiteLLM (ej. qwen4)")
+    sp_mu.add_argument("ollama_tags", nargs="*", help="Tags equivalentes en Ollama (ej. qwen4:latest qwen4:35b-a3b)")
+    sp_mu.set_defaults(func=cmd_models_use)
+
+    sp_mp = sub_models.add_parser("pull", help="Descarga un modelo en un nodo o en todos")
+    sp_mp.add_argument("target", help="Nombre del nodo o 'all'")
+    sp_mp.add_argument("model", help="Nombre del modelo en Ollama")
+    sp_mp.set_defaults(func=cmd_models_pull)
+
+    sp_md = sub_models.add_parser("distribute", help="Descarga 1 vez de Internet y replica por LAN")
+    sp_md.add_argument("model", help="Nombre del modelo en Ollama")
+    sp_md.set_defaults(func=cmd_models_distribute)
+
+    sp_mr = sub_models.add_parser("rm", help="Elimina un modelo de Ollama en un nodo o en todos")
+    sp_mr.add_argument("target", help="Nombre del nodo o 'all'")
+    sp_mr.add_argument("model", help="Nombre exacto del modelo en Ollama a borrar")
+    sp_mr.set_defaults(func=cmd_models_rm)
+
+    # warm
+    sp_warm = sub.add_parser("warm", help="Mantiene el modelo cargado en RAM/VRAM")
+    sp_warm.add_argument("model", nargs="?", help="Modelo en Ollama (por defecto el configurado en .env)")
+    sp_warm.add_argument("--daemon", action="store_true", help="Ejecutar periódicamente en bucle")
+    sp_warm.set_defaults(func=cmd_warm)
+
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

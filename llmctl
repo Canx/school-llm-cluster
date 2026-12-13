@@ -27,6 +27,7 @@ import concurrent.futures
 import getpass
 import ipaddress
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -262,6 +263,7 @@ def cmd_nodes_discover(args):
 def _require_paramiko():
     try:
         import paramiko
+        logging.getLogger("paramiko").setLevel(logging.CRITICAL)
         return paramiko
     except ImportError:
         print("[!] Este subcomando requiere 'paramiko'. Instálalo con: pip install paramiko")

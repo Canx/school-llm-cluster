@@ -5,6 +5,10 @@ Servidor proxy compatible con la **API de OpenAI** basado en [LiteLLM](https://d
 ## Características principales
 
 - **Instalación en un comando (`./install.sh`)**: genera claves seguras automáticamente, crea los archivos de configuración y levanta Docker Compose.
+- **Autodescubrimiento de nodos en LAN (`./llmctl nodes discover`)**:
+  - Escanea en paralelo las subredes físicas locales (ignorando bridges Docker) en busca de equipos con Ollama en el puerto `11434`.
+  - Verifica `/api/tags`, resuelve automáticamente su hostname `.local` (mDNS) y su dirección MAC (ARP, lista para WoL), y los añade a `nodes.json` con `--add`.
+  - Opcionalmente, activando `AUTO_DISCOVER=true` en `.env`, el `cron` incorpora automáticamente cualquier equipo nuevo del centro en cuanto arranque Ollama.
 - **Sincronización dinámica en caliente (`update_nodes_ip.py`)**:
   - Localiza cada nodo en paralelo por IP fija, mDNS (`.local` vía Avahi) o tabla ARP por MAC.
   - Envía **Wake-on-LAN (WoL)** a los nodos apagados.
@@ -43,7 +47,13 @@ En los nodos de inferencia:
    ./install.sh
    ```
 
-2. Edita `nodes.json` con los equipos Ollama de tu centro (puedes usar `ip`, `mdns`, `mac` o combinarlos):
+2. Autodescubre los nodos Ollama de tu red (o edita `nodes.json` manualmente):
+
+   ```bash
+   ./llmctl nodes discover --add
+   ```
+
+   También puedes editar `nodes.json` a mano (puedes usar `ip`, `mdns`, `mac` o combinarlos):
 
    ```json
    [
@@ -98,6 +108,9 @@ curl -H "Authorization: Bearer <MASTER_KEY>" http://localhost:4000/model/info
 
 # Gestionar nodos en nodes.json
 ./llmctl nodes list
+./llmctl nodes discover                               # escanear LAN buscando nodos Ollama
+./llmctl nodes discover --add                         # añadir los encontrados y sincronizar
+./llmctl nodes discover --subnet 192.168.1.0/24 --add # escanear una subred concreta
 ./llmctl nodes add aula2-pc1 --mdns aula2-pc1.local --mac aa:bb:cc:dd:ee:ff
 ./llmctl nodes rm aula2-pc1
 

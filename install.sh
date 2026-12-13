@@ -71,7 +71,16 @@ fi
 echo "[*] Levantando PostgreSQL y LiteLLM con Docker Compose..."
 docker compose up -d
 
-# 6. Preguntar si se desea instalar el cron de descubrimiento cada 5 min
+# 6. Preguntar si se desea autodescubrir nodos Ollama en la red local
+if [ -t 0 ]; then
+  read -r -p "¿Escanear ahora la red local para autodescubrir nodos Ollama? [S/n] " DISC
+  DISC="${DISC:-S}"
+  if [[ "$DISC" =~ ^[SsYy]$ ]]; then
+    ./llmctl nodes discover --add || true
+  fi
+fi
+
+# 7. Preguntar si se desea instalar el cron de descubrimiento cada 5 min
 CRON_LINE="*/5 * * * * /usr/bin/python3 ${BASE_DIR}/update_nodes_ip.py >/tmp/update_nodes_ip.log 2>&1"
 if [ -t 0 ]; then
   read -r -p "¿Instalar tarea cron cada 5 minutos para sincronizar nodos automáticamente? [S/n] " RESP

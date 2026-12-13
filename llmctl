@@ -7,6 +7,7 @@ Ejemplos:
   ./llmctl sync
   ./llmctl wake all
   ./llmctl nodes list
+  ./llmctl nodes discover [--add] [--subnet 192.168.1.0/24]
   ./llmctl nodes add aula2-pc1 --mdns aula2-pc1.local --mac aa:bb:cc:dd:ee:ff
   ./llmctl nodes rm aula2-pc1
   ./llmctl models list
@@ -204,6 +205,53 @@ def cmd_nodes_rm(args):
     cluster.sync_nodes(wake_offline=False, quiet=False)
 
 
+def cmd_nodes_discover(args):
+    subnets = [s.strip() for s in args.subnet.split(",") if s.strip()] if args.subnet else None
+    print("[*] Escaneando red local en busca de nodos Ollama (puerto 11434)...")
+    discovered, scanned = cluster.discover_ollama_nodes(
+        subnets=subnets,
+        include_local=args.include_local,
+    )
+    if not scanned:
+        print("[!] No se detectaron subredes locales escaneables. Indica una manualmente con --subnet (ej. 192.168.1.0/24).")
+        return
+
+    print(f"[*] Subredes escaneadas: {', '.join(scanned)}")
+    if not discovered:
+        print("[-] No se encontró ningún nodo Ollama activo en este momento.")
+        return
+
+    existing = cluster.load_nodes()
+    existing_macs = {n["mac"].lower() for n in existing if n.get("mac")}
+    existing_mdns = {n["mdns"].lower() for n in existing if n.get("mdns")}
+    existing_ips = {n["ip"] for n in existing if n.get("ip")}
+    existing_names = {n["name"].lower() for n in existing if n.get("name")}
+
+    header = f"{'NOMBRE':<14} {'IP':<16} {'mDNS / HOST':<22} {'MAC':<19} {'REGISTRO':<10} {'MODELOS'}"
+    print("\n" + header)
+    print("-" * len(header))
+    for d in discovered:
+        known = (
+            (d.get("mac") and d["mac"].lower() in existing_macs)
+            or (d.get("mdns") and d["mdns"].lower() in existing_mdns)
+            or (d["ip"] in existing_ips)
+            or (d["name"].lower() in existing_names)
+        )
+        reg = "EN CLÚSTER" if known else "NUEVO"
+        models_str = ", ".join(d["models"]) if d["models"] else "(sin modelos)"
+        print(
+            f"{d['name']:<14} {d['ip']:<16} {(d.get('mdns') or '-'):<22} "
+            f"{(d.get('mac') or '-'):<19} {reg:<10} {models_str}"
+        )
+
+    if args.add:
+        added, updated = cluster.merge_discovered_nodes(discovered)
+        print(f"\n[+] nodes.json actualizado -> añadidos: {added or '-'} | enriquecidos: {updated or '-'}")
+        cluster.sync_nodes(wake_offline=False, quiet=False)
+    else:
+        print("\n[*] Usa './llmctl nodes discover --add' para añadirlos automáticamente a nodes.json y sincronizar.")
+
+
 def cmd_models_list(_args):
     if cluster.OLLAMA_TARGET_MODELS:
         print(f"Modo filtrado (.env): MODEL_NAME={cluster.MODEL_NAME} -> Ollama tags: {', '.join(cluster.OLLAMA_TARGET_MODELS)}")
@@ -337,6 +385,12 @@ def build_parser():
     sp_nr = sub_nodes.add_parser("rm", help="Elimina un nodo y sincroniza LiteLLM")
     sp_nr.add_argument("name", help="Nombre del nodo a eliminar")
     sp_nr.set_defaults(func=cmd_nodes_rm)
+
+    sp_nd = sub_nodes.add_parser("discover", help="Autodescubre nodos Ollama en la red local")
+    sp_nd.add_argument("--subnet", help="Subred(es) CIDR separadas por coma (por defecto autodetectadas)")
+    sp_nd.add_argument("--add", action="store_true", help="Añadir automáticamente los nodos descubiertos a nodes.json y sincronizar")
+    sp_nd.add_argument("--include-local", action="store_true", help="Incluir también Ollama local de este mismo servidor")
+    sp_nd.set_defaults(func=cmd_nodes_discover)
 
     # models
     sp_models = sub.add_parser("models", help="Gestionar modelos del clúster")

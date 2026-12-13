@@ -10,6 +10,7 @@ Configuración:
   - nodes.json (lista de nodos Ollama del clúster)
 """
 import concurrent.futures
+import ipaddress
 import json
 import os
 import socket
@@ -74,6 +75,11 @@ MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "16384"))
 REQUEST_TIMEOUT = int(os.environ.get("REQUEST_TIMEOUT", "600"))
 BROADCAST_IP = os.environ.get("BROADCAST_IP", "255.255.255.255").strip()
 SSH_USER = os.environ.get("SSH_USER", os.environ.get("USER", "admin")).strip()
+AUTO_DISCOVER = os.environ.get("AUTO_DISCOVER", "false").strip().lower() in ("1", "true", "yes", "on")
+_raw_subnets = os.environ.get("DISCOVER_SUBNET", "").strip()
+DISCOVER_SUBNETS = [s.strip() for s in _raw_subnets.split(",") if s.strip()]
+
+_IGNORED_IFACE_PREFIXES = ("lo", "docker", "br-", "veth", "virbr", "cni", "flannel", "tun", "tap", "wg")
 
 
 def send_wol(mac_address):
@@ -161,6 +167,175 @@ def get_ollama_ps(ip):
         return []
 
 
+def detect_local_subnets():
+    """Detecta subredes IPv4 locales físicas (excluyendo bridges Docker/virtuales) y las IPs propias."""
+    subnets = []
+    local_ips = {"127.0.0.1"}
+    try:
+        out = subprocess.check_output(
+            ["ip", "-4", "-o", "addr", "show", "scope", "global"], timeout=3
+        ).decode("utf-8", errors="ignore")
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            iface = parts[1]
+            cidr = parts[3]
+            if "/" not in cidr:
+                continue
+            ip_str = cidr.split("/", 1)[0]
+            local_ips.add(ip_str)
+            if iface.startswith(_IGNORED_IFACE_PREFIXES):
+                continue
+            net = ipaddress.ip_network(cidr, strict=False)
+            # Evitar escanear subredes gigantes (p. ej. /16) salvo configuración explícita
+            if net.prefixlen >= 22:
+                subnets.append(str(net))
+    except Exception:
+        pass
+    return subnets, local_ips
+
+
+def _lookup_mac(ip):
+    """Obtiene la dirección MAC de una IP desde la tabla ARP del kernel."""
+    try:
+        out = subprocess.check_output(["ip", "neigh", "show", ip], timeout=2).decode("utf-8", errors="ignore")
+        parts = out.split()
+        if "lladdr" in parts:
+            idx = parts.index("lladdr")
+            if idx + 1 < len(parts):
+                return parts[idx + 1].lower()
+    except Exception:
+        pass
+    return None
+
+
+def _lookup_mdns(ip):
+    """Resuelve el hostname .local (vía Avahi) o DNS inverso para una IP."""
+    try:
+        out = subprocess.check_output(["avahi-resolve", "-4", "-a", ip], timeout=2).decode("utf-8", errors="ignore")
+        parts = out.strip().split()
+        if len(parts) >= 2 and "." in parts[1]:
+            return parts[1].rstrip(".")
+    except Exception:
+        pass
+    try:
+        host, _, _ = socket.gethostbyaddr(ip)
+        if host and host != ip:
+            return host.rstrip(".")
+    except Exception:
+        pass
+    return None
+
+
+def _probe_ollama_ip(ip, timeout=0.35):
+    """Comprueba si una IP tiene el puerto 11434 abierto y responde como servidor Ollama."""
+    try:
+        with socket.create_connection((ip, 11434), timeout=timeout):
+            pass
+    except Exception:
+        return None
+
+    models = get_ollama_models(ip)
+    if models is None:
+        return None
+
+    mdns = _lookup_mdns(ip)
+    mac = _lookup_mac(ip)
+    if mdns:
+        name = mdns.split(".")[0]
+    else:
+        name = f"ollama-{ip.split('.')[-1]}"
+
+    entry = {"name": name, "ip": ip, "models": models}
+    if mdns:
+        entry["mdns"] = mdns
+    if mac:
+        entry["mac"] = mac
+    return entry
+
+
+def discover_ollama_nodes(subnets=None, include_local=False, timeout=0.35):
+    """Escanea las subredes indicadas (o autodetectadas) buscando nodos Ollama en el puerto 11434."""
+    auto_subnets, local_ips = detect_local_subnets()
+    target_subnets = subnets if subnets else (DISCOVER_SUBNETS if DISCOVER_SUBNETS else auto_subnets)
+
+    candidate_ips = []
+    seen = set()
+    for cidr in target_subnets:
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        for host in net.hosts():
+            ip = str(host)
+            if not include_local and ip in local_ips:
+                continue
+            if ip not in seen:
+                seen.add(ip)
+                candidate_ips.append(ip)
+
+    if not candidate_ips:
+        return [], target_subnets
+
+    discovered = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
+        for res in ex.map(lambda ip: _probe_ollama_ip(ip, timeout=timeout), candidate_ips):
+            if res is not None:
+                discovered.append(res)
+
+    discovered.sort(key=lambda d: tuple(int(x) for x in d["ip"].split(".")))
+    return discovered, target_subnets
+
+
+def merge_discovered_nodes(discovered, path=NODES_FILE):
+    """Añade a nodes.json los nodos nuevos descubiertos y enriquece mac/mdns en los existentes."""
+    nodes = load_nodes(path)
+    added = []
+    updated = []
+
+    for item in discovered:
+        match = None
+        for existing in nodes:
+            if item.get("mac") and existing.get("mac") and existing["mac"].lower() == item["mac"].lower():
+                match = existing
+                break
+            if item.get("mdns") and existing.get("mdns") and existing["mdns"].lower() == item["mdns"].lower():
+                match = existing
+                break
+            if existing.get("ip") and existing["ip"] == item["ip"]:
+                match = existing
+                break
+            if existing.get("name", "").lower() == item["name"].lower():
+                match = existing
+                break
+
+        if match is not None:
+            changed = False
+            if item.get("mdns") and not match.get("mdns"):
+                match["mdns"] = item["mdns"]
+                changed = True
+            if item.get("mac") and not match.get("mac"):
+                match["mac"] = item["mac"]
+                changed = True
+            if changed:
+                updated.append(match["name"])
+        else:
+            new_entry = {"name": item["name"]}
+            if item.get("mdns"):
+                new_entry["mdns"] = item["mdns"]
+            else:
+                new_entry["ip"] = item["ip"]
+            if item.get("mac"):
+                new_entry["mac"] = item["mac"]
+            nodes.append(new_entry)
+            added.append(new_entry["name"])
+
+    if added or updated:
+        save_nodes(nodes, path)
+    return added, updated
+
+
 def resolve_node_ollama_model(node_models):
     """Devuelve el nombre exacto del modelo objetivo instalado en el nodo, o None."""
     for candidate in OLLAMA_TARGET_MODELS:
@@ -246,6 +421,13 @@ def probe_node(node, wake_offline=True):
 
 def sync_nodes(wake_offline=True, quiet=False):
     """Descubre nodos activos en paralelo y sincroniza LiteLLM en caliente."""
+    if AUTO_DISCOVER:
+        discovered, scanned = discover_ollama_nodes()
+        if discovered:
+            added, updated = merge_discovered_nodes(discovered)
+            if not quiet and (added or updated):
+                print(f"[*] Auto-discovery ({', '.join(scanned)}): añadidos={added or '-'}, actualizados={updated or '-'}")
+
     nodes = load_nodes(NODES_FILE)
     if not nodes:
         if not quiet:

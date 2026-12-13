@@ -29,6 +29,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -375,7 +376,34 @@ def _inspect_candidate_ssh(paramiko, ip, username, password):
     return info
 
 
-def _provision_single_host(paramiko, ip, username, password, model_to_pull):
+DESKTOP_RAM_RESERVE_GB = 6
+DISK_RESERVE_GB = 10
+
+
+def _estimate_model_gb(model_name):
+    """Estima la memoria/disco aproximada (GB) de un modelo Q4 según su nombre/tag."""
+    if not model_name:
+        return None
+    low = model_name.lower()
+    m = re.search(r"(\d+(?:\.\d+)?)b\b", low)
+    if m:
+        params_b = float(m.group(1))
+        return round(params_b * 0.65 + 1.0, 1)
+    if "qwen4" in low:
+        return 23.5
+    return None
+
+
+def _adaptive_context_length(ram_gb):
+    """Ajusta OLLAMA_CONTEXT_LENGTH según la RAM del equipo para proteger PCs compartidos."""
+    if ram_gb >= 48 * 0.9:
+        return cluster.CONTEXT_LENGTH
+    if ram_gb >= 24 * 0.9:
+        return min(cluster.CONTEXT_LENGTH, 32768)
+    return min(cluster.CONTEXT_LENGTH, 16384)
+
+
+def _provision_single_host(paramiko, ip, username, password, model_to_pull, force=False):
     print(f"\n[*] Aprovisionando {ip} (usuario SSH: {username})...")
     try:
         client = _ssh_connect(paramiko, ip, username, password, timeout=6)
@@ -384,18 +412,64 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull):
         return False
 
     try:
-        # 1. Detectar GPU
+        # 1. Detectar hardware, RAM y disco libre
         _, stdout, _ = client.exec_command(
-            "if command -v nvidia-smi >/dev/null 2>&1; then echo NVIDIA; "
-            "elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -iqE '(^|[^a-z])(amd|ati|radeon)([^a-z]|$)|advanced micro devices'; then echo AMD; "
-            "elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -iq 'nvidia'; then echo NVIDIA; "
-            "else echo CPU; fi",
-            timeout=8,
+            "echo RAM=$(awk '/MemTotal/ {printf \"%.0f\", $2/1024/1024}' /proc/meminfo); "
+            "DISK_PATH=/usr/share/ollama; [ -d \"$DISK_PATH\" ] || DISK_PATH=/; "
+            "echo DISK=$(df -BG --output=avail \"$DISK_PATH\" 2>/dev/null | tail -n1 | tr -dc '0-9'); "
+            "if command -v nvidia-smi >/dev/null 2>&1; then echo GPU=NVIDIA; "
+            "elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -iqE '(^|[^a-z])(amd|ati|radeon)([^a-z]|$)|advanced micro devices'; then echo GPU=AMD; "
+            "elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -iq 'nvidia'; then echo GPU=NVIDIA; "
+            "elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -iq 'intel'; then echo GPU=INTEL; "
+            "else echo GPU=CPU; fi",
+            timeout=10,
         )
-        gpu_type = stdout.read().decode("utf-8", errors="ignore").strip() or "CPU"
-        print(f"  [*] Hardware detectado: {gpu_type}")
+        raw_hw = stdout.read().decode("utf-8", errors="ignore")
+        ram_gb = 0
+        free_disk_gb = 0
+        gpu_type = "CPU"
+        for line in raw_hw.splitlines():
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            v = v.strip()
+            if k == "RAM" and v.isdigit():
+                ram_gb = int(v)
+            elif k == "DISK" and v.isdigit():
+                free_disk_gb = int(v)
+            elif k == "GPU" and v:
+                gpu_type = v
 
-        # 2. Instalar Ollama si no existe
+        ctx_len = _adaptive_context_length(ram_gb)
+        usable_ram = max(0, ram_gb - DESKTOP_RAM_RESERVE_GB)
+        print(
+            f"  [*] Hardware: {gpu_type} | RAM: {ram_gb} GB (usable respetando escritorio: ~{usable_ram} GB) | "
+            f"Disco libre: {free_disk_gb} GB | Contexto: {ctx_len}"
+        )
+
+        # 2. Comprobación previa de seguridad para el modelo a descargar
+        pull_allowed = bool(model_to_pull)
+        if model_to_pull:
+            est_gb = _estimate_model_gb(model_to_pull)
+            if est_gb is not None:
+                if est_gb > usable_ram and not force:
+                    print(
+                        f"  [!] AVISO: '{model_to_pull}' (~{est_gb} GB) supera la RAM segura para un PC compartido "
+                        f"({usable_ram} GB tras reservar {DESKTOP_RAM_RESERVE_GB} GB para el profesor)."
+                    )
+                    print("      Se instalará/configurará Ollama sin descargar ese modelo. Usa un modelo más ligero o --force.")
+                    pull_allowed = False
+                elif free_disk_gb > 0 and free_disk_gb < (est_gb + DISK_RESERVE_GB) and not force:
+                    print(
+                        f"  [!] AVISO: espacio libre insuficiente en disco ({free_disk_gb} GB; "
+                        f"se requieren ~{est_gb + DISK_RESERVE_GB:.0f} GB con margen de seguridad)."
+                    )
+                    print("      Se omitirá la descarga del modelo. Libera espacio o usa --force.")
+                    pull_allowed = False
+                else:
+                    print(f"  [+] Comprobación de modelo OK: '{model_to_pull}' (~{est_gb} GB) cabe con margen.")
+
+        # 3. Instalar Ollama si no existe
         _, stdout, _ = client.exec_command("command -v ollama", timeout=5)
         if not stdout.read().decode("utf-8", errors="ignore").strip():
             print("  [*] Instalando Ollama...")
@@ -403,7 +477,7 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull):
         else:
             print("  [+] Ollama ya está instalado.")
 
-        # 3. Paquetes Vulkan si es GPU/APU AMD
+        # 4. Paquetes Vulkan si es GPU/APU AMD
         extra_env = ""
         if gpu_type == "AMD":
             print("  [*] Instalando soporte Vulkan (Mesa RADV) para AMD...")
@@ -418,18 +492,21 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull):
                 'Environment="OLLAMA_IGPU_ENABLE=1"\n'
             )
 
-        # 4. Configurar systemd override
+        # 5. Configurar systemd override (prioridad mínima para no molestar al profesor)
         override_conf = (
             "[Service]\n"
             'Environment="OLLAMA_HOST=0.0.0.0:11434"\n'
             'Environment="OLLAMA_KEEP_ALIVE=5m"\n'
+            'Environment="OLLAMA_MAX_LOADED_MODELS=1"\n'
+            'Environment="OLLAMA_NUM_PARALLEL=1"\n'
             f"{extra_env}"
-            f'Environment="OLLAMA_CONTEXT_LENGTH={cluster.CONTEXT_LENGTH}"\n'
+            f'Environment="OLLAMA_CONTEXT_LENGTH={ctx_len}"\n'
             'Environment="OLLAMA_FLASH_ATTENTION=1"\n'
             'Environment="OLLAMA_KV_CACHE_TYPE=q8_0"\n'
-            "Nice=10\n"
+            "Nice=19\n"
+            "IOSchedulingClass=idle\n"
         )
-        print("  [*] Configurando servicio systemd de Ollama...")
+        print("  [*] Configurando servicio systemd de Ollama (Nice=19, IOSchedulingClass=idle)...")
         _ssh_run_sudo(
             client,
             password,
@@ -438,14 +515,14 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull):
             timeout=60,
         )
 
-        # 5. Iniciar descarga del modelo si corresponde
-        if model_to_pull:
+        # 6. Iniciar descarga del modelo si pasó la comprobación
+        if pull_allowed and model_to_pull:
             print(f"  [*] Iniciando descarga en segundo plano de '{model_to_pull}' (log en /tmp/ollama_pull.log)...")
             client.exec_command(f"nohup ollama pull {model_to_pull} >/tmp/ollama_pull.log 2>&1 &")
     finally:
         client.close()
 
-    # 6. Verificar acceso HTTP y registrar en nodes.json
+    # 7. Verificar acceso HTTP y registrar en nodes.json
     discovered = cluster._probe_ollama_ip(ip, timeout=2.0)
     if discovered:
         added, updated = cluster.merge_discovered_nodes([discovered])
@@ -561,7 +638,7 @@ def cmd_nodes_scan_candidates(args):
                 args.model or (cluster.MODEL_SPECS[0][1][0] if cluster.MODEL_SPECS else cluster.MODEL_NAME)
             )
             for a in aptos:
-                _provision_single_host(paramiko, a["ip"], username, password, default_model)
+                _provision_single_host(paramiko, a["ip"], username, password, default_model, force=args.force)
             cluster.sync_nodes(wake_offline=False, quiet=False)
         else:
             print("[*] Para instalar Ollama en ellos elige el modelo según su gama, por ejemplo:")
@@ -596,7 +673,7 @@ def cmd_nodes_provision(args):
     )
 
     for ip in target_ips:
-        _provision_single_host(paramiko, ip, username, password, model_to_pull)
+        _provision_single_host(paramiko, ip, username, password, model_to_pull, force=args.force)
 
     cluster.sync_nodes(wake_offline=False, quiet=False)
 
@@ -786,6 +863,7 @@ def build_parser():
     sp_nsc.add_argument("--provision", action="store_true", help="Instalar Ollama automáticamente en los equipos marcados como APTO")
     sp_nsc.add_argument("--model", help="Modelo Ollama a descargar si se usa --provision")
     sp_nsc.add_argument("--no-pull", action="store_true", help="No iniciar ollama pull al aprovisionar")
+    sp_nsc.add_argument("--force", action="store_true", help="Forzar descarga del modelo ignorando avisos de RAM/disco")
     sp_nsc.set_defaults(func=cmd_nodes_scan_candidates)
 
     sp_np = sub_nodes.add_parser("provision", help="Instala y configura Ollama + GPU en uno o varios equipos por SSH")
@@ -793,6 +871,7 @@ def build_parser():
     sp_np.add_argument("--user", help="Usuario SSH (por defecto SSH_USER de .env)")
     sp_np.add_argument("--model", help="Modelo Ollama a descargar tras instalar (por defecto el de .env)")
     sp_np.add_argument("--no-pull", action="store_true", help="Instalar Ollama sin descargar modelo todavía")
+    sp_np.add_argument("--force", action="store_true", help="Forzar descarga del modelo ignorando avisos de RAM/disco")
     sp_np.set_defaults(func=cmd_nodes_provision)
 
     # models

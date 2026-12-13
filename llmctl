@@ -312,7 +312,7 @@ def _inspect_candidate_ssh(paramiko, ip, username, password):
             "  echo GPU_INFO=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | head -n1); "
             "else "
             "  GPU_LINE=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | head -n1); "
-            "  if echo \"$GPU_LINE\" | grep -iqE 'amd|ati|radeon'; then echo GPU_TYPE=AMD; "
+            "  if echo \"$GPU_LINE\" | grep -iqE '(^|[^a-z])(amd|ati|radeon)([^a-z]|$)|advanced micro devices'; then echo GPU_TYPE=AMD; "
             "  elif echo \"$GPU_LINE\" | grep -iq 'nvidia'; then echo GPU_TYPE=NVIDIA; "
             "  elif echo \"$GPU_LINE\" | grep -iq 'intel'; then echo GPU_TYPE=INTEL; "
             "  else echo GPU_TYPE=CPU; fi; "
@@ -358,7 +358,7 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull):
         # 1. Detectar GPU
         _, stdout, _ = client.exec_command(
             "if command -v nvidia-smi >/dev/null 2>&1; then echo NVIDIA; "
-            "elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -iqE 'amd|ati|radeon'; then echo AMD; "
+            "elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -iqE '(^|[^a-z])(amd|ati|radeon)([^a-z]|$)|advanced micro devices'; then echo AMD; "
             "elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -iq 'nvidia'; then echo NVIDIA; "
             "else echo CPU; fi",
             timeout=8,
@@ -481,7 +481,7 @@ def cmd_nodes_scan_candidates(args):
             continue
         ram_str = f"{r['ram_gb']} GB"
         ol_str = "Sí" if r["ollama"] else "No"
-        meets_hw = (r["ram_gb"] >= args.min_ram) or (r["gpu_type"] == "NVIDIA")
+        meets_hw = (r["ram_gb"] >= args.min_ram * 0.9) or (r["gpu_type"] == "NVIDIA")
         if r["ollama"]:
             estado = "YA INSTALADO"
         elif meets_hw:

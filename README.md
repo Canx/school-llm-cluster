@@ -14,6 +14,9 @@ Servidor proxy compatible con la **API de OpenAI** basado en [LiteLLM](https://d
   - Envía **Wake-on-LAN (WoL)** a los nodos apagados.
   - Añade y elimina deployments en LiteLLM en tiempo real mediante la API (`/model/new` y `/model/delete`, con `STORE_MODEL_IN_DB=True`), **sin reiniciar el contenedor ni cortar sesiones activas** y respetando cualquier modelo añadido manualmente desde `/ui`.
   - Sin dependencias externas: solo requiere `python3` de la biblioteca estándar.
+- **Detección e instalación en nodos potenciales (`scan-candidates` y `provision`)**:
+  - `./llmctl nodes scan-candidates` escanea equipos por SSH en la LAN, inspecciona RAM y GPU (NVIDIA / AMD / Intel) y marca los equipos **APTOS** que aún no tienen Ollama.
+  - `./llmctl nodes provision <ip...>` instala Ollama, detecta automáticamente si necesita Vulkan (AMD) o no (NVIDIA/CPU), configura `systemd`, los añade a `nodes.json` y sincroniza LiteLLM en caliente.
 - **CLI unificado (`./llmctl`)**: consulta estado en vivo (`status`), añade/quita nodos (`nodes`), cambia el modelo activo (`models use`), distribuye por LAN (`models distribute`) o borra modelos antiguos en todos los PCs (`models rm`).
 - **Balanceo inteligente**: estrategia `least-busy` con `cooldown_time: 30` y reintentos automáticos entre nodos.
 - **Métricas Prometheus (`/metrics/`)**: listo para monitorizar peticiones en curso (`litellm_in_flight_requests`) y estado de cada nodo (`litellm_deployment_state`).
@@ -111,6 +114,8 @@ curl -H "Authorization: Bearer <MASTER_KEY>" http://localhost:4000/model/info
 ./llmctl nodes discover                               # escanear LAN buscando nodos Ollama
 ./llmctl nodes discover --add                         # añadir los encontrados y sincronizar
 ./llmctl nodes discover --subnet 192.168.1.0/24 --add # escanear una subred concreta
+./llmctl nodes scan-candidates --min-ram 32           # buscar PCs en LAN aptos (RAM/GPU) sin Ollama
+./llmctl nodes provision 192.168.1.40 192.168.1.41    # instalar Ollama + GPU y añadir al clúster
 ./llmctl nodes add aula2-pc1 --mdns aula2-pc1.local --mac aa:bb:cc:dd:ee:ff
 ./llmctl nodes rm aula2-pc1
 

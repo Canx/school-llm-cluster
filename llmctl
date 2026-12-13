@@ -8,6 +8,8 @@ Ejemplos:
   ./llmctl wake all
   ./llmctl nodes list
   ./llmctl nodes discover [--add] [--subnet 192.168.1.0/24]
+  ./llmctl nodes scan-candidates [--min-ram 32] [--subnet 192.168.1.0/24]
+  ./llmctl nodes provision <ip|nodo> [...]
   ./llmctl nodes add aula2-pc1 --mdns aula2-pc1.local --mac aa:bb:cc:dd:ee:ff
   ./llmctl nodes rm aula2-pc1
   ./llmctl models list
@@ -20,8 +22,11 @@ Ejemplos:
 """
 import argparse
 import concurrent.futures
+import getpass
+import ipaddress
 import json
 import os
+import socket
 import subprocess
 import sys
 import urllib.error
@@ -252,6 +257,290 @@ def cmd_nodes_discover(args):
         print("\n[*] Usa './llmctl nodes discover --add' para añadirlos automáticamente a nodes.json y sincronizar.")
 
 
+def _require_paramiko():
+    try:
+        import paramiko
+        return paramiko
+    except ImportError:
+        print("[!] Este subcomando requiere 'paramiko'. Instálalo con: pip install paramiko")
+        sys.exit(1)
+
+
+def _ssh_connect(paramiko, ip, username, password, timeout=5):
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    connect_kwargs = {"username": username, "timeout": timeout}
+    if password:
+        connect_kwargs["password"] = password
+    client.connect(ip, **connect_kwargs)
+    return client
+
+
+def _ssh_run_sudo(client, password, cmd, timeout=180):
+    if password:
+        stdin, stdout, stderr = client.exec_command(f"sudo -S -p '' bash -c {json.dumps(cmd)}", timeout=timeout)
+        stdin.write(password + "\n")
+        stdin.flush()
+    else:
+        stdin, stdout, stderr = client.exec_command(f"sudo -n bash -c {json.dumps(cmd)}", timeout=timeout)
+    out = stdout.read().decode("utf-8", errors="ignore").strip()
+    err = stderr.read().decode("utf-8", errors="ignore").strip()
+    return out, err
+
+
+def _probe_ssh_port(ip, timeout=0.35):
+    try:
+        with socket.create_connection((ip, 22), timeout=timeout):
+            return ip
+    except Exception:
+        return None
+
+
+def _inspect_candidate_ssh(paramiko, ip, username, password):
+    try:
+        client = _ssh_connect(paramiko, ip, username, password, timeout=4)
+    except Exception:
+        return {"ip": ip, "ok": False}
+
+    try:
+        probe_cmd = (
+            "echo HOST=$(hostname); "
+            "echo RAM=$(awk '/MemTotal/ {printf \"%.0f\", $2/1024/1024}' /proc/meminfo); "
+            "echo OLLAMA=$(command -v ollama >/dev/null 2>&1 && echo YES || echo NO); "
+            "if command -v nvidia-smi >/dev/null 2>&1; then "
+            "  echo GPU_TYPE=NVIDIA; "
+            "  echo GPU_INFO=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | head -n1); "
+            "else "
+            "  GPU_LINE=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | head -n1); "
+            "  if echo \"$GPU_LINE\" | grep -iqE 'amd|ati|radeon'; then echo GPU_TYPE=AMD; "
+            "  elif echo \"$GPU_LINE\" | grep -iq 'nvidia'; then echo GPU_TYPE=NVIDIA; "
+            "  elif echo \"$GPU_LINE\" | grep -iq 'intel'; then echo GPU_TYPE=INTEL; "
+            "  else echo GPU_TYPE=CPU; fi; "
+            "  echo GPU_INFO=\"$GPU_LINE\"; "
+            "fi"
+        )
+        _, stdout, _ = client.exec_command(probe_cmd, timeout=8)
+        raw = stdout.read().decode("utf-8", errors="ignore")
+    finally:
+        client.close()
+
+    info = {"ip": ip, "ok": True, "host": ip, "ram_gb": 0, "ollama": False, "gpu_type": "CPU", "gpu_info": "-"}
+    for line in raw.splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if k == "HOST" and v:
+            info["host"] = v
+        elif k == "RAM" and v.isdigit():
+            info["ram_gb"] = int(v)
+        elif k == "OLLAMA":
+            info["ollama"] = (v == "YES")
+        elif k == "GPU_TYPE" and v:
+            info["gpu_type"] = v
+        elif k == "GPU_INFO" and v:
+            # Limpiar prefijo PCI tipo "03:00.0 VGA compatible controller: "
+            if ": " in v:
+                v = v.split(": ", 1)[1]
+            info["gpu_info"] = v[:40]
+    return info
+
+
+def _provision_single_host(paramiko, ip, username, password, model_to_pull):
+    print(f"\n[*] Aprovisionando {ip} (usuario SSH: {username})...")
+    try:
+        client = _ssh_connect(paramiko, ip, username, password, timeout=6)
+    except Exception as e:
+        print(f"  [!] Error conectando por SSH a {ip}: {e}")
+        return False
+
+    try:
+        # 1. Detectar GPU
+        _, stdout, _ = client.exec_command(
+            "if command -v nvidia-smi >/dev/null 2>&1; then echo NVIDIA; "
+            "elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -iqE 'amd|ati|radeon'; then echo AMD; "
+            "elif lspci 2>/dev/null | grep -iE 'vga|3d|display' | grep -iq 'nvidia'; then echo NVIDIA; "
+            "else echo CPU; fi",
+            timeout=8,
+        )
+        gpu_type = stdout.read().decode("utf-8", errors="ignore").strip() or "CPU"
+        print(f"  [*] Hardware detectado: {gpu_type}")
+
+        # 2. Instalar Ollama si no existe
+        _, stdout, _ = client.exec_command("command -v ollama", timeout=5)
+        if not stdout.read().decode("utf-8", errors="ignore").strip():
+            print("  [*] Instalando Ollama...")
+            _ssh_run_sudo(client, password, "curl -fsSL https://ollama.com/install.sh | sh", timeout=300)
+        else:
+            print("  [+] Ollama ya está instalado.")
+
+        # 3. Paquetes Vulkan si es GPU/APU AMD
+        extra_env = ""
+        if gpu_type == "AMD":
+            print("  [*] Instalando soporte Vulkan (Mesa RADV) para AMD...")
+            _ssh_run_sudo(
+                client,
+                password,
+                "DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq mesa-vulkan-drivers libvulkan1",
+                timeout=180,
+            )
+            extra_env = (
+                'Environment="OLLAMA_VULKAN=1"\n'
+                'Environment="OLLAMA_IGPU_ENABLE=1"\n'
+            )
+
+        # 4. Configurar systemd override
+        override_conf = (
+            "[Service]\n"
+            'Environment="OLLAMA_HOST=0.0.0.0:11434"\n'
+            'Environment="OLLAMA_KEEP_ALIVE=5m"\n'
+            f"{extra_env}"
+            f'Environment="OLLAMA_CONTEXT_LENGTH={cluster.CONTEXT_LENGTH}"\n'
+            'Environment="OLLAMA_FLASH_ATTENTION=1"\n'
+            'Environment="OLLAMA_KV_CACHE_TYPE=q8_0"\n'
+            "Nice=10\n"
+        )
+        print("  [*] Configurando servicio systemd de Ollama...")
+        _ssh_run_sudo(
+            client,
+            password,
+            f"mkdir -p /etc/systemd/system/ollama.service.d && cat <<'EOF' > /etc/systemd/system/ollama.service.d/override.conf\n{override_conf}EOF\n"
+            "systemctl daemon-reload && systemctl enable --now ollama && systemctl restart ollama",
+            timeout=60,
+        )
+
+        # 5. Iniciar descarga del modelo si corresponde
+        if model_to_pull:
+            print(f"  [*] Iniciando descarga en segundo plano de '{model_to_pull}' (log en /tmp/ollama_pull.log)...")
+            client.exec_command(f"nohup ollama pull {model_to_pull} >/tmp/ollama_pull.log 2>&1 &")
+    finally:
+        client.close()
+
+    # 6. Verificar acceso HTTP y registrar en nodes.json
+    discovered = cluster._probe_ollama_ip(ip, timeout=2.0)
+    if discovered:
+        added, updated = cluster.merge_discovered_nodes([discovered])
+        print(f"  [+] Ollama verificado en {ip}:11434 -> nodes.json (añadidos: {added or '-'}, actualizados: {updated or '-'})")
+        return True
+    print(f"  [!] Ollama no respondió aún en {ip}:11434 (revisa firewall o espera unos segundos).")
+    return False
+
+
+def cmd_nodes_scan_candidates(args):
+    paramiko = _require_paramiko()
+    auto_subnets, local_ips = cluster.detect_local_subnets()
+    subnets = (
+        [s.strip() for s in args.subnet.split(",") if s.strip()]
+        if args.subnet
+        else (cluster.DISCOVER_SUBNETS if cluster.DISCOVER_SUBNETS else auto_subnets)
+    )
+    if not subnets:
+        print("[!] No se detectaron subredes escaneables. Indica --subnet (ej. 192.168.1.0/24).")
+        return
+
+    candidate_ips = []
+    seen = set()
+    for cidr in subnets:
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        for host in net.hosts():
+            ip = str(host)
+            if ip not in local_ips and ip not in seen:
+                seen.add(ip)
+                candidate_ips.append(ip)
+
+    print(f"[*] Buscando equipos con SSH (puerto 22) en: {', '.join(subnets)}...")
+    ssh_ips = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
+        for res in ex.map(_probe_ssh_port, candidate_ips):
+            if res:
+                ssh_ips.append(res)
+
+    ssh_ips.sort(key=lambda ip: tuple(int(x) for x in ip.split(".")))
+    if not ssh_ips:
+        print("[-] No se encontró ningún equipo con SSH accesible en la subred.")
+        return
+
+    username = args.user or cluster.SSH_USER
+    print(f"[*] Encontrados {len(ssh_ips)} equipos con SSH abierto. Inspeccionando hardware como '{username}'...")
+    password = getpass.getpass(f"Contraseña SSH para '{username}' (Enter para usar clave SSH): ")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(ssh_ips))) as ex:
+        results = list(ex.map(lambda ip: _inspect_candidate_ssh(paramiko, ip, username, password), ssh_ips))
+
+    header = f"{'IP':<16} {'HOSTNAME':<18} {'RAM':<8} {'GPU':<7} {'OLLAMA':<8} {'ESTADO':<14} {'DETALLE GPU'}"
+    print("\n" + header)
+    print("-" * len(header))
+
+    aptos = []
+    for r in results:
+        if not r["ok"]:
+            print(f"{r['ip']:<16} {'-':<18} {'-':<8} {'-':<7} {'-':<8} {'SIN ACCESO':<14} -")
+            continue
+        ram_str = f"{r['ram_gb']} GB"
+        ol_str = "Sí" if r["ollama"] else "No"
+        meets_hw = (r["ram_gb"] >= args.min_ram) or (r["gpu_type"] == "NVIDIA")
+        if r["ollama"]:
+            estado = "YA INSTALADO"
+        elif meets_hw:
+            estado = "APTO"
+            aptos.append(r)
+        else:
+            estado = "RAM BAJA"
+        print(
+            f"{r['ip']:<16} {r['host'][:17]:<18} {ram_str:<8} {r['gpu_type']:<7} "
+            f"{ol_str:<8} {estado:<14} {r['gpu_info']}"
+        )
+
+    if aptos:
+        ips_str = " ".join(a["ip"] for a in aptos)
+        print(f"\n[+] {len(aptos)} equipo(s) APTO(s) sin Ollama (>= {args.min_ram} GB RAM o GPU NVIDIA): {ips_str}")
+        if args.provision:
+            default_model = None if args.no_pull else (
+                args.model or (cluster.OLLAMA_TARGET_MODELS[0] if cluster.OLLAMA_TARGET_MODELS else cluster.MODEL_NAME)
+            )
+            for a in aptos:
+                _provision_single_host(paramiko, a["ip"], username, password, default_model)
+            cluster.sync_nodes(wake_offline=False, quiet=False)
+        else:
+            print(f"[*] Para instalar Ollama en ellos ejecuta:\n    ./llmctl nodes provision {ips_str}")
+    else:
+        print(f"\n[*] No se encontraron equipos nuevos aptos (>= {args.min_ram} GB RAM o GPU NVIDIA).")
+
+
+def cmd_nodes_provision(args):
+    paramiko = _require_paramiko()
+    nodes_by_name = {n["name"].lower(): n for n in cluster.load_nodes()}
+
+    target_ips = []
+    for t in args.targets:
+        if t.lower() in nodes_by_name:
+            ip = cluster.resolve_ip(nodes_by_name[t.lower()])
+            if not ip:
+                print(f"[-] Nodo '{t}' está apagado o no responde.")
+                continue
+            target_ips.append(ip)
+        else:
+            target_ips.append(t)
+
+    if not target_ips:
+        print("[!] No hay objetivos accesibles para aprovisionar.")
+        sys.exit(1)
+
+    username = args.user or cluster.SSH_USER
+    password = getpass.getpass(f"Contraseña SSH/sudo para '{username}' (Enter para usar clave SSH): ")
+    model_to_pull = None if args.no_pull else (
+        args.model or (cluster.OLLAMA_TARGET_MODELS[0] if cluster.OLLAMA_TARGET_MODELS else cluster.MODEL_NAME)
+    )
+
+    for ip in target_ips:
+        _provision_single_host(paramiko, ip, username, password, model_to_pull)
+
+    cluster.sync_nodes(wake_offline=False, quiet=False)
+
+
 def cmd_models_list(_args):
     if cluster.OLLAMA_TARGET_MODELS:
         print(f"Modo filtrado (.env): MODEL_NAME={cluster.MODEL_NAME} -> Ollama tags: {', '.join(cluster.OLLAMA_TARGET_MODELS)}")
@@ -391,6 +680,22 @@ def build_parser():
     sp_nd.add_argument("--add", action="store_true", help="Añadir automáticamente los nodos descubiertos a nodes.json y sincronizar")
     sp_nd.add_argument("--include-local", action="store_true", help="Incluir también Ollama local de este mismo servidor")
     sp_nd.set_defaults(func=cmd_nodes_discover)
+
+    sp_nsc = sub_nodes.add_parser("scan-candidates", help="Escanea equipos por SSH para detectar candidatos aptos para Ollama")
+    sp_nsc.add_argument("--subnet", help="Subred(es) CIDR separadas por coma (por defecto autodetectadas)")
+    sp_nsc.add_argument("--min-ram", type=int, default=32, help="RAM mínima en GB para marcar como APTO (por defecto: 32)")
+    sp_nsc.add_argument("--user", help="Usuario SSH (por defecto SSH_USER de .env)")
+    sp_nsc.add_argument("--provision", action="store_true", help="Instalar Ollama automáticamente en los equipos marcados como APTO")
+    sp_nsc.add_argument("--model", help="Modelo Ollama a descargar si se usa --provision")
+    sp_nsc.add_argument("--no-pull", action="store_true", help="No iniciar ollama pull al aprovisionar")
+    sp_nsc.set_defaults(func=cmd_nodes_scan_candidates)
+
+    sp_np = sub_nodes.add_parser("provision", help="Instala y configura Ollama + GPU en uno o varios equipos por SSH")
+    sp_np.add_argument("targets", nargs="+", help="IP(s) o nombre(s) de nodo a aprovisionar")
+    sp_np.add_argument("--user", help="Usuario SSH (por defecto SSH_USER de .env)")
+    sp_np.add_argument("--model", help="Modelo Ollama a descargar tras instalar (por defecto el de .env)")
+    sp_np.add_argument("--no-pull", action="store_true", help="Instalar Ollama sin descargar modelo todavía")
+    sp_np.set_defaults(func=cmd_nodes_provision)
 
     # models
     sp_models = sub.add_parser("models", help="Gestionar modelos del clúster")

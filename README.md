@@ -1,0 +1,121 @@
+# LiteLLM + Clúster Dinámico de Nodos Ollama (para Centros Educativos)
+
+Servidor proxy compatible con la **API de OpenAI** basado en [LiteLLM](https://docs.litellm.ai/) + PostgreSQL, diseñado para aprovechar PCs de aulas o departamentos con [Ollama](https://ollama.com/) en red local como nodos de inferencia compartidos.
+
+## Características principales
+
+- **Instalación en un comando (`./install.sh`)**: genera claves seguras automáticamente, crea los archivos de configuración y levanta Docker Compose.
+- **Descubrimiento dinámico de nodos (`update_nodes_ip.py`)**:
+  - Localiza cada nodo por IP fija, mDNS (`.local` vía Avahi) o tabla ARP por MAC.
+  - Envía **Wake-on-LAN (WoL)** a los nodos apagados.
+  - Registra automáticamente los nodos activos en `config.yaml` (y deja `model_list: []` cuando todos están apagados para no mostrar falsos nodos disponibles).
+  - Sin dependencias externas: solo requiere `python3` de la biblioteca estándar.
+- **Balanceo inteligente**: estrategia `least-busy` con `cooldown_time: 30` y reintentos automáticos entre nodos.
+- **Métricas Prometheus (`/metrics/`)**: listo para monitorizar peticiones en curso (`litellm_in_flight_requests`) y estado de cada nodo (`litellm_deployment_state`).
+- **Herramientas de clúster incluidas**:
+  - `setup_ollama_nodes.py`: instala y configura Ollama + Vulkan + contexto largo vía SSH en los nodos.
+  - `distribute_model.py`: descarga un modelo una sola vez de Internet y lo replica por LAN Gigabit al resto de nodos.
+  - `pull_model.py`: descarga un modelo en uno o todos los nodos activos.
+  - `keep_warm_nodes.py`: mantiene el modelo cargado en RAM/VRAM para evitar cargas en frío.
+
+---
+
+## Requisitos
+
+En el servidor central:
+- Linux (Debian/Ubuntu) con **Docker** y **Docker Compose v2**.
+- **Python 3** (`avahi-utils` recomendado si usas nombres `.local`).
+- *(Opcional)* `pip install paramiko` solo si vas a usar `setup_ollama_nodes.py` para aprovisionar nodos por SSH.
+
+En los nodos de inferencia:
+- PCs en la misma red local ejecutando **Ollama** escuchando en el puerto `11434` (`OLLAMA_HOST=0.0.0.0:11434`).
+
+---
+
+## Instalación rápida
+
+1. Clona el repositorio y ejecuta el instalador:
+
+   ```bash
+   git clone https://github.com/Canx/llm-server.git
+   cd llm-server
+   ./install.sh
+   ```
+
+2. Edita `nodes.json` con los equipos Ollama de tu centro (puedes usar `ip`, `mdns`, `mac` o combinarlos):
+
+   ```json
+   [
+     { "name": "aula1-pc1", "mdns": "aula1-pc1.local", "mac": "00:11:22:33:44:55" },
+     { "name": "servidor-gpu", "ip": "192.168.1.50" }
+   ]
+   ```
+
+3. Ajusta `.env` si quieres cambiar el modelo expuesto (`MODEL_NAME` y `OLLAMA_TARGET_MODELS`), el puerto (`LITELLM_PORT`) o la dirección de broadcast WoL (`BROADCAST_IP`).
+   - Si dejas `OLLAMA_TARGET_MODELS` vacío, LiteLLM expondrá **todos** los modelos instalados en los nodos activos.
+   - Si indicas tags (por ejemplo `OLLAMA_TARGET_MODELS=qwen4:latest,qwen4:35b-a3b`), solo se expondrá `MODEL_NAME` (`qwen4`) en los nodos que lo tengan instalado.
+
+4. Ejecuta la primera sincronización manual (o espera a la tarea `cron` cada 5 minutos):
+
+   ```bash
+   python3 update_nodes_ip.py
+   ```
+
+---
+
+## Endpoints útiles
+
+Sustituye `<MASTER_KEY>` por el valor de `LITELLM_MASTER_KEY` en tu `.env`:
+
+| Endpoint | Descripción |
+| :--- | :--- |
+| `http://<servidor>:4000/v1` | Endpoint compatible con OpenAI (`/v1/chat/completions`, `/v1/models`) |
+| `http://<servidor>:4000/ui` | Panel web de LiteLLM (gestión de API keys virtuales, usuarios y límites) |
+| `http://<servidor>:4000/model/info` | Lista de deployments activos y sus `api_base` |
+| `http://<servidor>:4000/metrics/` | Métricas Prometheus (requiere `Authorization: Bearer <MASTER_KEY>` y barra final `/`) |
+
+Prueba rápida:
+
+```bash
+curl -H "Authorization: Bearer <MASTER_KEY>" http://localhost:4000/model/info
+```
+
+---
+
+## Scripts de mantenimiento
+
+```bash
+# Sincronizar nodos activos con config.yaml y reiniciar LiteLLM si hay cambios
+python3 update_nodes_ip.py
+
+# Aprovisionar Ollama + Vulkan + systemd override en los nodos (requiere paramiko)
+python3 setup_ollama_nodes.py
+
+# Descargar un modelo 1 vez de Internet y replicarlo por LAN a todos los nodos activos
+python3 distribute_model.py qwen4:latest
+
+# Descargar un modelo directamente en un nodo o en todos
+python3 pull_model.py all qwen4:latest
+
+# Mantener el modelo cargado en memoria (one-shot o daemon cada 10 min)
+python3 keep_warm_nodes.py --daemon
+```
+
+---
+
+## Estructura del repositorio
+
+```text
+├── docker-compose.yml      # LiteLLM + PostgreSQL 16 (lee secretos de .env)
+├── install.sh              # Instalador interactivo
+├── .env.example            # Plantilla de configuración y secretos
+├── nodes.example.json      # Plantilla de nodos Ollama
+├── config.example.yaml     # Plantilla base de configuración de LiteLLM
+├── update_nodes_ip.py      # Descubrimiento dinámico de nodos + WoL + sync
+├── setup_ollama_nodes.py   # Aprovisionamiento SSH de nodos Ollama
+├── distribute_model.py     # Replicación de modelos por LAN
+├── pull_model.py           # Descarga remota de modelos en nodos
+└── keep_warm_nodes.py      # Warm-up periódico de modelos
+```
+
+> **Nota de seguridad**: `.env`, `nodes.json` y `config.yaml` están en `.gitignore` para evitar subir claves o datos internos de tu red a Git.

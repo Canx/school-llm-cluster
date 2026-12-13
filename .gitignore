@@ -1,0 +1,26 @@
+# Local secrets and cluster configuration (do not commit)
+.env
+nodes.json
+config.yaml
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+
+# Aider chat history
+.aider*
+
+# Logs and temporary files
+*.log
+/tmp/
+
+# OS / Editor files
+.DS_Store
+.idea/
+.vscode/

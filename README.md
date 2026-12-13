@@ -155,12 +155,12 @@ LiteLLM reintenta automáticamente la petición en otro nodo disponible (`num_re
 **¿El sistema despierta solos los ordenadores de los profesores?**
 No por defecto (`SYNC_WOL=false` en `.env`). Solo se envían paquetes Wake-on-LAN si ejecutas `./llmctl wake <nodo>` a mano o si activas explícitamente `SYNC_WOL=true`.
 
-**¿Puedo subir mis cambios sin exponer claves ni datos de mi centro?**
-Sí: `.env`, `nodes.json` y `config.yaml` están incluidos en `.gitignore`, de modo que tus contraseñas, IPs y direcciones MAC nunca se suben a Git.
+**¿Cómo actualizo el servidor más adelante sin perder mi configuración?**
+Ejecuta `git pull` seguido de `docker compose pull && docker compose up -d`. Tus archivos locales (`.env`, `nodes.json` y `config.yaml`) y la base de datos de PostgreSQL se conservan intactos.
 
 ---
 
-## Estructura del repositorio
+## Archivos principales
 
 ```text
 ├── docker-compose.yml      # Stack completo: LiteLLM + PostgreSQL 16 + node-sync

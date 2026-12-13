@@ -14,9 +14,9 @@ import time
 import urllib.error
 import urllib.request
 
-from update_nodes_ip import NODES, MODEL_NAME, OLLAMA_TARGET_MODELS, resolve_ip
+from update_nodes_ip import NODES, MODEL_NAME, MODEL_SPECS, resolve_ip
 
-DEFAULT_MODEL = OLLAMA_TARGET_MODELS[0] if OLLAMA_TARGET_MODELS else MODEL_NAME
+DEFAULT_MODEL = MODEL_SPECS[0][1][0] if MODEL_SPECS else MODEL_NAME
 INTERVAL_MIN = 10
 REQUEST_TIMEOUT = 300
 

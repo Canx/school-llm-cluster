@@ -31,10 +31,11 @@ COMPOSE_FILE = os.path.join(BASE_DIR, "docker-compose.yml")
 MANAGED_ID_PREFIX = "cluster::"
 
 
-def load_dotenv(path=ENV_FILE):
-    """Load KEY=VALUE variables from .env without overriding existing environment variables."""
+def parse_dotenv(path=ENV_FILE):
+    """Parse KEY=VALUE pairs from a .env file into a dictionary."""
+    values = {}
     if not os.path.exists(path):
-        return
+        return values
     with open(path, "r", encoding="utf-8") as f:
         for raw_line in f:
             line = raw_line.strip()
@@ -43,6 +44,16 @@ def load_dotenv(path=ENV_FILE):
             key, val = line.split("=", 1)
             key = key.strip()
             val = val.strip().strip('"').strip("'")
+            values[key] = val
+    return values
+
+
+def load_dotenv(path=ENV_FILE, override=False):
+    """Load KEY=VALUE variables from .env into os.environ."""
+    for key, val in parse_dotenv(path).items():
+        if override:
+            os.environ[key] = val
+        else:
             os.environ.setdefault(key, val)
 
 
@@ -62,19 +73,6 @@ def save_nodes(nodes, path=NODES_FILE):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(nodes, f, indent=2, ensure_ascii=False)
         f.write("\n")
-
-
-load_dotenv(ENV_FILE)
-NODES = load_nodes(NODES_FILE)
-
-LITELLM_PORT = int(os.environ.get("LITELLM_PORT", "4000"))
-LITELLM_URL = os.environ.get("LITELLM_URL", f"http://127.0.0.1:{LITELLM_PORT}").rstrip("/")
-LITELLM_MASTER_KEY = os.environ.get("LITELLM_MASTER_KEY", "").strip()
-
-MODEL_NAME = os.environ.get("MODEL_NAME", "qwen4").strip()
-_raw_targets = os.environ.get("OLLAMA_TARGET_MODELS", "").strip()
-OLLAMA_TARGET_MODELS = [m.strip() for m in _raw_targets.split(",") if m.strip()]
-_raw_allowed = os.environ.get("ALLOWED_MODELS", "").strip()
 
 
 def parse_allowed_models(raw_allowed, fallback_name="", fallback_targets=None):
@@ -112,17 +110,46 @@ def format_allowed_models(specs):
     return ",".join(f"{pub}={'|'.join(tags)}" for pub, tags in specs)
 
 
-MODEL_SPECS = parse_allowed_models(_raw_allowed, MODEL_NAME, OLLAMA_TARGET_MODELS)
-CONTEXT_LENGTH = int(os.environ.get("CONTEXT_LENGTH", "131072"))
-MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "16384"))
-REQUEST_TIMEOUT = int(os.environ.get("REQUEST_TIMEOUT", "600"))
-BROADCAST_IP = os.environ.get("BROADCAST_IP", "255.255.255.255").strip()
-SSH_USER = os.environ.get("SSH_USER", os.environ.get("USER", "admin")).strip()
-AUTO_DISCOVER = os.environ.get("AUTO_DISCOVER", "false").strip().lower() in ("1", "true", "yes", "on")
-_raw_subnets = os.environ.get("DISCOVER_SUBNET", "").strip()
-DISCOVER_SUBNETS = [s.strip() for s in _raw_subnets.split(",") if s.strip()]
-SYNC_INTERVAL = int(os.environ.get("SYNC_INTERVAL", "120"))
-SYNC_WOL = os.environ.get("SYNC_WOL", "false").strip().lower() in ("1", "true", "yes", "on")
+def reload_config(path=ENV_FILE):
+    """Reload configuration globals from .env (with fallback to os.environ)."""
+    global LITELLM_PORT, LITELLM_URL, LITELLM_MASTER_KEY
+    global MODEL_NAME, OLLAMA_TARGET_MODELS, MODEL_SPECS
+    global CONTEXT_LENGTH, MAX_OUTPUT_TOKENS, REQUEST_TIMEOUT
+    global BROADCAST_IP, SSH_USER, AUTO_DISCOVER, DISCOVER_SUBNETS
+    global SYNC_INTERVAL, SYNC_WOL
+
+    env_vals = parse_dotenv(path)
+
+    def _get(key, default=""):
+        if key in env_vals:
+            return env_vals[key]
+        return os.environ.get(key, default)
+
+    LITELLM_PORT = int(_get("LITELLM_PORT", "4000") or "4000")
+    LITELLM_URL = _get("LITELLM_URL", f"http://127.0.0.1:{LITELLM_PORT}").rstrip("/")
+    LITELLM_MASTER_KEY = _get("LITELLM_MASTER_KEY", "").strip()
+
+    MODEL_NAME = _get("MODEL_NAME", "qwen4").strip()
+    raw_targets = _get("OLLAMA_TARGET_MODELS", "").strip()
+    OLLAMA_TARGET_MODELS = [m.strip() for m in raw_targets.split(",") if m.strip()]
+    raw_allowed = _get("ALLOWED_MODELS", "").strip()
+    MODEL_SPECS = parse_allowed_models(raw_allowed, MODEL_NAME, OLLAMA_TARGET_MODELS)
+
+    CONTEXT_LENGTH = int(_get("CONTEXT_LENGTH", "131072") or "131072")
+    MAX_OUTPUT_TOKENS = int(_get("MAX_OUTPUT_TOKENS", "16384") or "16384")
+    REQUEST_TIMEOUT = int(_get("REQUEST_TIMEOUT", "600") or "600")
+    BROADCAST_IP = _get("BROADCAST_IP", "255.255.255.255").strip()
+    SSH_USER = _get("SSH_USER", os.environ.get("USER", "admin")).strip()
+    AUTO_DISCOVER = _get("AUTO_DISCOVER", "false").strip().lower() in ("1", "true", "yes", "on")
+    raw_subnets = _get("DISCOVER_SUBNET", "").strip()
+    DISCOVER_SUBNETS = [s.strip() for s in raw_subnets.split(",") if s.strip()]
+    SYNC_INTERVAL = int(_get("SYNC_INTERVAL", "120") or "120")
+    SYNC_WOL = _get("SYNC_WOL", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+load_dotenv(ENV_FILE)
+NODES = load_nodes(NODES_FILE)
+reload_config(ENV_FILE)
 
 _IGNORED_IFACE_PREFIXES = ("lo", "docker", "br-", "veth", "virbr", "cni", "flannel", "tun", "tap", "wg")
 
@@ -542,6 +569,8 @@ def probe_node(node, wake_offline=True):
 
 def sync_nodes(wake_offline=True, quiet=False):
     """Discover active nodes in parallel and hot-sync LiteLLM."""
+    reload_config(ENV_FILE)
+
     if AUTO_DISCOVER:
         discovered, scanned = discover_ollama_nodes()
         if discovered:
@@ -654,12 +683,18 @@ def sync_nodes(wake_offline=True, quiet=False):
 
 def main():
     daemon = "--daemon" in sys.argv
-    wake = SYNC_WOL if "--no-wol" not in sys.argv else False
-    if "--wol" in sys.argv:
-        wake = True
+    force_no_wol = "--no-wol" in sys.argv
+    force_wol = "--wol" in sys.argv
+
+    def _effective_wake():
+        if force_wol:
+            return True
+        if force_no_wol:
+            return False
+        return SYNC_WOL
 
     if not daemon:
-        sync_nodes(wake_offline=wake, quiet=False)
+        sync_nodes(wake_offline=_effective_wake(), quiet=False)
         return
 
     stop = False
@@ -671,7 +706,10 @@ def main():
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
 
-    print(f"[*] node-sync service started (interval={SYNC_INTERVAL}s, WoL={wake}, auto_discover={AUTO_DISCOVER}).", flush=True)
+    print(
+        f"[*] node-sync service started (interval={SYNC_INTERVAL}s, WoL={_effective_wake()}, auto_discover={AUTO_DISCOVER}).",
+        flush=True,
+    )
     # Wait a few seconds for LiteLLM's initial startup if launched together
     for _ in range(15):
         if stop:
@@ -684,7 +722,8 @@ def main():
 
     while not stop:
         try:
-            sync_nodes(wake_offline=wake, quiet=False)
+            reload_config(ENV_FILE)
+            sync_nodes(wake_offline=_effective_wake(), quiet=False)
         except Exception as e:
             print(f"[!] Sync cycle error: {e}", flush=True)
         sys.stdout.flush()

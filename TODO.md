@@ -20,6 +20,24 @@ Planned improvements focused on real-world school and campus deployments.
 - [ ] **Quick guide for Windows Ollama nodes**
   - Document a PowerShell one-liner to expose `OLLAMA_HOST=0.0.0.0:11434` and open the Windows Firewall rule so existing Windows lab PCs can be auto-discovered by `./llmctl nodes discover --add`.
 
+- [ ] **Systemd RAM guardrail (`MemoryHigh`) for shared teacher PCs**
+  - Add `MemoryHigh=<RAM - 6G>` in Ollama's systemd override during `provision` so Linux reclaims memory before a teacher's desktop starts swapping under heavy browser/VM load.
+
+- [ ] **Per-node context length awareness**
+  - Store each node's actual `context_length` in `nodes.json` and pass it as `max_input_tokens` to LiteLLM so long prompts are not silently truncated on smaller 16–32 GB nodes.
+
+- [ ] **Faster failover for sudden power-offs**
+  - Lower default light health-check interval (e.g. 30s for known nodes while keeping full subnet auto-discovery on a slower cycle) so abruptly powered-off classroom PCs are removed from LiteLLM faster.
+
+- [ ] **Parallel & server-relayed LAN model distribution**
+  - Improve `distribute_model.py` to replicate models in parallel (e.g. 3 nodes at a time) via the central server rather than relying on direct node-to-node passwordless SSH.
+
+- [ ] **Cluster diagnostics & pull progress (`./llmctl doctor`)**
+  - Add `./llmctl doctor` to check Docker, PostgreSQL, LiteLLM `/ui`, GPU group permissions, and live progress of background `ollama pull` jobs (`/tmp/ollama_pull.log`).
+
+- [ ] **GitHub Actions CI**
+  - Run `python3 -m unittest discover -s tests` and `bash -n install.sh` automatically on every push and pull request.
+
 ## Non-Goals (by design)
 
 - **Distributed multi-PC layer splitting (e.g. OLOL-style):** fragile and slow over shared school Gigabit LANs where classroom PCs can power off at any time; running full 8B–35B models per node is much more reliable.

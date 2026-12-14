@@ -259,14 +259,30 @@ def get_ollama_models(ip):
         return None
 
 
-def get_ollama_ps(ip):
-    """Devuelve los modelos actualmente cargados en RAM/VRAM en el nodo Ollama."""
+def get_ollama_ps_info(ip):
+    """Devuelve detalles (nombre, contexto, tamaño y VRAM) de los modelos cargados en Ollama."""
     try:
         with urllib.request.urlopen(f"http://{ip}:11434/api/ps", timeout=2) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            return [m.get("name") for m in data.get("models", []) if m.get("name")]
+            items = []
+            for m in data.get("models", []):
+                name = m.get("name")
+                if not name:
+                    continue
+                items.append({
+                    "name": name,
+                    "size": int(m.get("size") or 0),
+                    "size_vram": int(m.get("size_vram") or 0),
+                    "context_length": int(m.get("context_length") or 0),
+                })
+            return items
     except Exception:
         return []
+
+
+def get_ollama_ps(ip):
+    """Devuelve los modelos actualmente cargados en RAM/VRAM en el nodo Ollama."""
+    return [m["name"] for m in get_ollama_ps_info(ip)]
 
 
 def detect_local_subnets():

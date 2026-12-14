@@ -124,7 +124,7 @@ Toda la administración del clúster se hace desde un único comando:
 ./llmctl nodes list                                   # ver nodos registrados en nodes.json
 ./llmctl nodes discover --add                         # detectar nodos Ollama en la LAN y añadirlos
 ./llmctl nodes scan-candidates [--subnet 10.0.0.0/24] # evaluar hardware de PCs por SSH
-./llmctl nodes provision <ip...> [--model <modelo>]   # instalar Ollama + config segura en PCs
+./llmctl nodes provision <ip|nodo|all...> [--model <modelo>] [--no-pull] [--context <N>]  # instalar/reconfigurar Ollama + GPU + contexto máximo seguro
 ./llmctl nodes add aula1-pc1 --mdns aula1-pc1.local --mac aa:bb:cc:dd:ee:ff
 ./llmctl nodes rm aula1-pc1
 

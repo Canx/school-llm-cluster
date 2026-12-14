@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-llmctl - CLI unificado para gestionar el clúster LiteLLM + Ollama.
+llmctl - Unified CLI to manage the LiteLLM + Ollama cluster.
 
-Ejemplos:
+Examples:
   ./llmctl status
   ./llmctl sync
   ./llmctl wake all
   ./llmctl nodes list
   ./llmctl nodes discover [--add] [--subnet 192.168.1.0/24]
   ./llmctl nodes scan-candidates [--min-ram 32] [--subnet 192.168.1.0/24]
-  ./llmctl nodes provision <ip|nodo> [...]
-  ./llmctl nodes add aula2-pc1 --mdns aula2-pc1.local --mac aa:bb:cc:dd:ee:ff
-  ./llmctl nodes rm aula2-pc1
+  ./llmctl nodes provision <ip|node> [...]
+  ./llmctl nodes add lab2-pc1 --mdns lab2-pc1.local --mac aa:bb:cc:dd:ee:ff
+  ./llmctl nodes rm lab2-pc1
   ./llmctl models list
   ./llmctl models use qwen4 qwen4:latest qwen4:35b-a3b
   ./llmctl models add qwen-lite qwen3:8b qwen2.5:7b
@@ -41,7 +41,7 @@ import update_nodes_ip as cluster
 
 
 def _update_env_vars(updates):
-    """Actualiza o añade claves en .env preservando comentarios y el resto de líneas."""
+    """Update or append keys in .env while preserving comments and other lines."""
     lines = []
     if os.path.exists(cluster.ENV_FILE):
         with open(cluster.ENV_FILE, "r", encoding="utf-8") as f:
@@ -68,7 +68,7 @@ def _update_env_vars(updates):
 
 
 def _get_in_flight_requests():
-    """Lee litellm_in_flight_requests de /metrics/ (restando 1 por el propio scrape)."""
+    """Read litellm_in_flight_requests from /metrics/ (subtracting 1 for the scrape itself)."""
     headers = {}
     if cluster.LITELLM_MASTER_KEY:
         headers["Authorization"] = f"Bearer {cluster.LITELLM_MASTER_KEY}"
@@ -114,7 +114,7 @@ def _format_ps_mem(entry):
 
 def cmd_status(_args):
     nodes = cluster.load_nodes()
-    print(f"=== Clúster Ollama ({len(nodes)} nodos configurados) ===")
+    print(f"=== Ollama Cluster ({len(nodes)} configured nodes) ===")
 
     if nodes:
         def inspect(n):
@@ -127,8 +127,8 @@ def cmd_status(_args):
             results = list(ex.map(inspect, nodes))
 
         header = (
-            f"{'NODO':<12} {'ESTADO':<10} {'IP':<16} "
-            f"{'CARGADO (CTX)':<24} {'MEMORIA (GPU / CPU)':<34} {'INSTALADOS'}"
+            f"{'NODE':<12} {'STATE':<10} {'IP':<16} "
+            f"{'LOADED (CTX)':<24} {'MEMORY (GPU / CPU)':<34} {'INSTALLED'}"
         )
         print(header)
         print("-" * len(header))
@@ -149,27 +149,27 @@ def cmd_status(_args):
             else:
                 online_count += 1
                 state = "ONLINE"
-                installed = ", ".join(r["models"]) if r["models"] else "(ninguno)"
+                installed = ", ".join(r["models"]) if r["models"] else "(none)"
                 loaded = ", ".join(_format_ps_entry(e) for e in r["loaded"]) if r["loaded"] else "-"
                 mem = ", ".join(_format_ps_mem(e) for e in r["loaded"]) if r["loaded"] else "-"
             print(f"{name:<12} {state:<10} {ip:<16} {loaded:<24} {mem:<34} {installed}")
-        print(f"\nNodos Ollama online: {online_count}/{len(nodes)}")
+        print(f"\nOnline Ollama nodes: {online_count}/{len(nodes)}")
     else:
-        print("(No hay nodos en nodes.json)")
+        print("(No nodes configured in nodes.json)")
 
     print(f"\n=== LiteLLM ({cluster.LITELLM_URL}) ===")
     try:
         deps = cluster.get_litellm_models()
         in_flight = _get_in_flight_requests()
-        in_flight_str = str(in_flight) if in_flight is not None else "n/d"
-        print(f"Deployments activos: {len(deps)} | Peticiones en curso: {in_flight_str}")
+        in_flight_str = str(in_flight) if in_flight is not None else "n/a"
+        print(f"Active deployments: {len(deps)} | In-flight requests: {in_flight_str}")
         for d in deps:
             dep_id = d.get("model_info", {}).get("id", "?")
             mname = d.get("model_name", "?")
             params = d.get("litellm_params", {})
             print(f"  - {mname} -> {params.get('model')} @ {params.get('api_base')} (id: {dep_id})")
     except Exception as e:
-        print(f"[!] No se pudo conectar a LiteLLM: {e}")
+        print(f"[!] Could not connect to LiteLLM: {e}")
 
 
 def cmd_sync(args):
@@ -182,25 +182,25 @@ def cmd_wake(args):
     target = args.target.lower()
     matched = nodes if target == "all" else [n for n in nodes if n["name"].lower() == target]
     if not matched:
-        print(f"[!] Nodo '{args.target}' no encontrado en nodes.json.")
+        print(f"[!] Node '{args.target}' not found in nodes.json.")
         sys.exit(1)
     for n in matched:
         mac = n.get("mac")
         if not mac:
-            print(f"[-] {n['name']}: sin dirección MAC configurada.")
+            print(f"[-] {n['name']}: no MAC address configured.")
             continue
         if cluster.send_wol(mac):
-            print(f"[+] {n['name']}: Magic Packet WoL enviado a {mac}")
+            print(f"[+] {n['name']}: WoL Magic Packet sent to {mac}")
         else:
-            print(f"[!] {n['name']}: error enviando WoL a {mac}")
+            print(f"[!] {n['name']}: failed to send WoL to {mac}")
 
 
 def cmd_nodes_list(_args):
     nodes = cluster.load_nodes()
     if not nodes:
-        print("(No hay nodos configurados en nodes.json)")
+        print("(No nodes configured in nodes.json)")
         return
-    print(f"{'NOMBRE':<14} {'IP FIJA':<16} {'mDNS':<22} {'MAC'}")
+    print(f"{'NAME':<14} {'STATIC IP':<16} {'mDNS':<22} {'MAC'}")
     print("-" * 72)
     for n in nodes:
         print(
@@ -213,7 +213,7 @@ def cmd_nodes_list(_args):
 
 def cmd_nodes_add(args):
     if not any([args.ip, args.mdns, args.mac]):
-        print("[!] Debes indicar al menos uno de: --ip, --mdns o --mac.")
+        print("[!] You must specify at least one of: --ip, --mdns, or --mac.")
         sys.exit(1)
     nodes = cluster.load_nodes()
     entry = {"name": args.name}
@@ -234,35 +234,35 @@ def cmd_nodes_add(args):
         nodes.append(entry)
 
     cluster.save_nodes(nodes)
-    action = "actualizado" if updated else "añadido"
-    print(f"[+] Nodo '{args.name}' {action} en nodes.json.")
+    action = "updated" if updated else "added"
+    print(f"[+] Node '{args.name}' {action} in nodes.json.")
 
 
 def cmd_nodes_rm(args):
     nodes = cluster.load_nodes()
     new_nodes = [n for n in nodes if n["name"].lower() != args.name.lower()]
     if len(new_nodes) == len(nodes):
-        print(f"[!] Nodo '{args.name}' no encontrado en nodes.json.")
+        print(f"[!] Node '{args.name}' not found in nodes.json.")
         sys.exit(1)
     cluster.save_nodes(new_nodes)
-    print(f"[+] Nodo '{args.name}' eliminado de nodes.json.")
+    print(f"[+] Node '{args.name}' removed from nodes.json.")
     cluster.sync_nodes(wake_offline=False, quiet=False)
 
 
 def cmd_nodes_discover(args):
     subnets = [s.strip() for s in args.subnet.split(",") if s.strip()] if args.subnet else None
-    print("[*] Escaneando red local en busca de nodos Ollama (puerto 11434)...")
+    print("[*] Scanning local network for Ollama nodes (port 11434)...")
     discovered, scanned = cluster.discover_ollama_nodes(
         subnets=subnets,
         include_local=args.include_local,
     )
     if not scanned:
-        print("[!] No se detectaron subredes locales escaneables. Indica una manualmente con --subnet (ej. 192.168.1.0/24).")
+        print("[!] No scannable local subnets detected. Specify one manually with --subnet (e.g. 192.168.1.0/24).")
         return
 
-    print(f"[*] Subredes escaneadas: {', '.join(scanned)}")
+    print(f"[*] Scanned subnets: {', '.join(scanned)}")
     if not discovered:
-        print("[-] No se encontró ningún nodo Ollama activo en este momento.")
+        print("[-] No active Ollama nodes found at this time.")
         return
 
     existing = cluster.load_nodes()
@@ -271,7 +271,7 @@ def cmd_nodes_discover(args):
     existing_ips = {n["ip"] for n in existing if n.get("ip")}
     existing_names = {n["name"].lower() for n in existing if n.get("name")}
 
-    header = f"{'NOMBRE':<14} {'IP':<16} {'mDNS / HOST':<22} {'MAC':<19} {'REGISTRO':<10} {'MODELOS'}"
+    header = f"{'NAME':<14} {'IP':<16} {'mDNS / HOST':<22} {'MAC':<19} {'STATUS':<11} {'MODELS'}"
     print("\n" + header)
     print("-" * len(header))
     for d in discovered:
@@ -281,19 +281,19 @@ def cmd_nodes_discover(args):
             or (d["ip"] in existing_ips)
             or (d["name"].lower() in existing_names)
         )
-        reg = "EN CLÚSTER" if known else "NUEVO"
-        models_str = ", ".join(d["models"]) if d["models"] else "(sin modelos)"
+        reg = "IN CLUSTER" if known else "NEW"
+        models_str = ", ".join(d["models"]) if d["models"] else "(no models)"
         print(
             f"{d['name']:<14} {d['ip']:<16} {(d.get('mdns') or '-'):<22} "
-            f"{(d.get('mac') or '-'):<19} {reg:<10} {models_str}"
+            f"{(d.get('mac') or '-'):<19} {reg:<11} {models_str}"
         )
 
     if args.add:
         added, updated = cluster.merge_discovered_nodes(discovered)
-        print(f"\n[+] nodes.json actualizado -> añadidos: {added or '-'} | enriquecidos: {updated or '-'}")
+        print(f"\n[+] nodes.json updated -> added: {added or '-'} | enriched: {updated or '-'}")
         cluster.sync_nodes(wake_offline=False, quiet=False)
     else:
-        print("\n[*] Usa './llmctl nodes discover --add' para añadirlos automáticamente a nodes.json y sincronizar.")
+        print("\n[*] Run './llmctl nodes discover --add' to automatically add them to nodes.json and sync.")
 
 
 def _require_paramiko():
@@ -302,7 +302,7 @@ def _require_paramiko():
         logging.getLogger("paramiko").setLevel(logging.CRITICAL)
         return paramiko
     except ImportError:
-        print("[!] Este subcomando requiere 'paramiko'. Instálalo con: pip install paramiko")
+        print("[!] This subcommand requires 'paramiko'. Install it with: pip install paramiko")
         sys.exit(1)
 
 
@@ -417,7 +417,7 @@ DISK_RESERVE_GB = 10
 
 
 def _estimate_model_gb(model_name):
-    """Estima la memoria/disco aproximada (GB) de un modelo Q4 según su nombre/tag."""
+    """Estimate approximate RAM/disk size (GB) of a Q4 model from its name/tag."""
     if not model_name:
         return None
     low = model_name.lower()
@@ -432,9 +432,9 @@ def _estimate_model_gb(model_name):
 
 def _adaptive_context_length(ram_gb, model_gb=None, gpu_type="CPU", gpu_vram_gb=0.0, gtt_gb=0.0):
     """
-    Calcula el mayor OLLAMA_CONTEXT_LENGTH seguro para el hardware del nodo
-    (con Flash Attention + KV cache q8_0), respetando la reserva de escritorio
-    y evitando desbordar la VRAM/GTT de la GPU cuando el modelo cabe en ella.
+    Compute the largest safe OLLAMA_CONTEXT_LENGTH for the node's hardware
+    (with Flash Attention + q8_0 KV cache), respecting the desktop RAM reserve
+    and avoiding GPU VRAM/GTT overflow when the model fits on the GPU.
     """
     max_ctx = cluster.CONTEXT_LENGTH
     tiers = sorted({t for t in (262144, 131072, 65536, 32768, 16384, 8192) if t <= max_ctx} | {max_ctx}, reverse=True)
@@ -449,7 +449,7 @@ def _adaptive_context_length(ram_gb, model_gb=None, gpu_type="CPU", gpu_vram_gb=
             return min(max_ctx, 32768)
         return min(max_ctx, 16384)
 
-    # Estimación de KV cache por cada 1K tokens con q8_0 + Flash Attention (modelos GQA modernos)
+    # Estimated KV cache per 1K tokens with q8_0 + Flash Attention (modern GQA models)
     if model_gb >= 16:
         kv_gb_per_1k = 0.06
     elif model_gb >= 8:
@@ -457,8 +457,8 @@ def _adaptive_context_length(ram_gb, model_gb=None, gpu_type="CPU", gpu_vram_gb=
     else:
         kv_gb_per_1k = 0.03
 
-    # Presupuesto efectivo: si el modelo cabe en la GPU (VRAM dedicada o VRAM+GTT en APU AMD),
-    # ajustamos el contexto para mantener el 100% en GPU sin expulsar capas a CPU.
+    # Effective budget: if the model fits in GPU memory (dedicated VRAM or VRAM+GTT on AMD APU),
+    # size the context to keep 100% on GPU without spilling layers to CPU.
     budget_gb = usable_ram
     if gpu_type == "NVIDIA" and gpu_vram_gb > model_gb + 1.0:
         budget_gb = gpu_vram_gb
@@ -477,7 +477,7 @@ def _adaptive_context_length(ram_gb, model_gb=None, gpu_type="CPU", gpu_vram_gb=
 
 
 def _detect_amd_vulkan_device(client, password):
-    """Detecta el índice y nombre de la GPU física AMD en Vulkan (evitando llvmpipe)."""
+    """Detect the physical AMD GPU index and name in Vulkan (skipping llvmpipe)."""
     cmd = (
         "vulkaninfo --summary 2>/dev/null | awk '"
         "/^GPU[0-9]+:/ { idx=$1; gsub(/[^0-9]/,\"\",idx); name=\"\"; drv=\"\"; dtype=\"\"; next } "
@@ -492,7 +492,7 @@ def _detect_amd_vulkan_device(client, password):
         parts = line.split("|", 2)
         if len(parts) == 3 and parts[0].isdigit():
             candidates.append((int(parts[0]), parts[1].strip(), parts[2].strip()))
-    # Priorizar driver Mesa RADV / AMD
+    # Prefer Mesa RADV / AMD driver
     for idx, drv, name in candidates:
         if "radv" in drv.lower() or "amd" in name.lower() or "radeon" in name.lower():
             return idx, drv, name
@@ -500,15 +500,15 @@ def _detect_amd_vulkan_device(client, password):
 
 
 def _provision_single_host(paramiko, ip, username, password, model_to_pull, force=False, context_override=None):
-    print(f"\n[*] Aprovisionando {ip} (usuario SSH: {username})...")
+    print(f"\n[*] Provisioning {ip} (SSH user: {username})...")
     try:
         client = _ssh_connect(paramiko, ip, username, password, timeout=6)
     except Exception as e:
-        print(f"  [!] Error conectando por SSH a {ip}: {e}")
+        print(f"  [!] SSH connection error to {ip}: {e}")
         return False
 
     try:
-        # 1. Detectar hardware, RAM, disco libre, GPU y memoria de vídeo (VRAM / GTT)
+        # 1. Detect hardware, RAM, free disk, GPU, and video memory (VRAM / GTT)
         _, stdout, _ = client.exec_command(
             "echo RAM=$(awk '/MemTotal/ {printf \"%.0f\", $2/1024/1024}' /proc/meminfo); "
             "DISK_PATH=/usr/share/ollama; [ -d \"$DISK_PATH\" ] || DISK_PATH=/; "
@@ -554,7 +554,7 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull, forc
             elif k == "GPU_GTT_MB" and v.isdigit():
                 gtt_gb = round(int(v) / 1024.0, 1)
 
-        # Determinar tamaño estimado del modelo (del --model o de los modelos ya instalados si --no-pull)
+        # Determine estimated model size (from --model or installed models when --no-pull)
         ref_model = model_to_pull
         est_gb = _estimate_model_gb(ref_model) if ref_model else None
         if est_gb is None:
@@ -581,40 +581,40 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull, forc
             mem_extra = f" | VRAM: {gpu_vram_gb:.1f} GB + GTT: {gtt_gb:.1f} GB"
         print(
             f"  [*] Hardware: {gpu_desc}{mem_extra} | RAM: {ram_gb} GB (usable: ~{usable_ram} GB) | "
-            f"Disco libre: {free_disk_gb} GB | Contexto objetivo: {ctx_len}"
+            f"Free disk: {free_disk_gb} GB | Target context: {ctx_len}"
         )
 
-        # 2. Comprobación previa de seguridad para el modelo a descargar
+        # 2. Pre-flight safety checks for the model to pull
         pull_allowed = bool(model_to_pull)
         if model_to_pull:
             pull_est_gb = _estimate_model_gb(model_to_pull)
             if pull_est_gb is not None:
                 if pull_est_gb > usable_ram and not force:
                     print(
-                        f"  [!] AVISO: '{model_to_pull}' (~{pull_est_gb} GB) supera la RAM segura para un PC compartido "
-                        f"({usable_ram} GB tras reservar {DESKTOP_RAM_RESERVE_GB} GB para el profesor)."
+                        f"  [!] WARNING: '{model_to_pull}' (~{pull_est_gb} GB) exceeds safe RAM for a shared PC "
+                        f"({usable_ram} GB after reserving {DESKTOP_RAM_RESERVE_GB} GB for the desktop user)."
                     )
-                    print("      Se instalará/configurará Ollama sin descargar ese modelo. Usa un modelo más ligero o --force.")
+                    print("      Ollama will be installed/configured without pulling this model. Use a lighter model or --force.")
                     pull_allowed = False
                 elif free_disk_gb > 0 and free_disk_gb < (pull_est_gb + DISK_RESERVE_GB) and not force:
                     print(
-                        f"  [!] AVISO: espacio libre insuficiente en disco ({free_disk_gb} GB; "
-                        f"se requieren ~{pull_est_gb + DISK_RESERVE_GB:.0f} GB con margen de seguridad)."
+                        f"  [!] WARNING: insufficient free disk space ({free_disk_gb} GB; "
+                        f"requires ~{pull_est_gb + DISK_RESERVE_GB:.0f} GB with safety margin)."
                     )
-                    print("      Se omitirá la descarga del modelo. Libera espacio o usa --force.")
+                    print("      Skipping model pull. Free up disk space or use --force.")
                     pull_allowed = False
                 else:
-                    print(f"  [+] Comprobación de modelo OK: '{model_to_pull}' (~{pull_est_gb} GB) cabe con margen.")
+                    print(f"  [+] Model check OK: '{model_to_pull}' (~{pull_est_gb} GB) fits comfortably.")
 
-        # 3. Instalar Ollama si no existe
+        # 3. Install Ollama if not present
         _, stdout, _ = client.exec_command("command -v ollama", timeout=5)
         if not stdout.read().decode("utf-8", errors="ignore").strip():
-            print("  [*] Instalando Ollama...")
+            print("  [*] Installing Ollama...")
             _ssh_run_sudo(client, password, "curl -fsSL https://ollama.com/install.sh | sh", timeout=300)
         else:
-            print("  [+] Ollama ya está instalado.")
+            print("  [+] Ollama is already installed.")
 
-        # 4. Configurar soporte GPU y permisos de dispositivo (render/video)
+        # 4. Configure GPU support and device permissions (render/video)
         extra_env = ""
         extra_service = ""
         if gpu_type in ("AMD", "NVIDIA"):
@@ -627,7 +627,7 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull, forc
             extra_service = "SupplementaryGroups=render video\n"
 
         if gpu_type == "AMD":
-            print("  [*] Configurando soporte Vulkan (Mesa RADV) para GPU/APU AMD...")
+            print("  [*] Configuring Vulkan (Mesa RADV) support for AMD GPU/APU...")
             _ssh_run_sudo(
                 client,
                 password,
@@ -642,17 +642,17 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull, forc
                 'Environment="OLLAMA_IGPU_ENABLE=1"\n'
             )
             if vk_idx is not None:
-                print(f"  [+] GPU Vulkan detectada: GPU{vk_idx} = {vk_name} (driver: {vk_drv})")
+                print(f"  [+] Vulkan GPU detected: GPU{vk_idx} = {vk_name} (driver: {vk_drv})")
                 extra_env += f'Environment="GGML_VK_VISIBLE_DEVICES={vk_idx}"\n'
             else:
-                print("  [*] vulkaninfo no listó índice RADV (habitual en sesiones sin DISPLAY); se activan OLLAMA_VULKAN=1 y OLLAMA_IGPU_ENABLE=1.")
+                print("  [*] vulkaninfo did not list a RADV index (common in headless SSH); enabling OLLAMA_VULKAN=1 and OLLAMA_IGPU_ENABLE=1.")
             if gtt_gb > 0 and est_gb is not None and (gpu_vram_gb + gtt_gb) < (est_gb + 2.0):
                 print(
-                    f"  [!] AVISO: VRAM+GTT actual ({gpu_vram_gb + gtt_gb:.1f} GB) es menor que el modelo estimado (~{est_gb} GB). "
-                    "Puede necesitar más memoria GTT/UMA en BIOS o /etc/modprobe.d/amdgpu.conf para evitar capas en CPU."
+                    f"  [!] WARNING: current VRAM+GTT ({gpu_vram_gb + gtt_gb:.1f} GB) is smaller than the estimated model (~{est_gb} GB). "
+                    "You may need more GTT/UMA memory in BIOS or /etc/modprobe.d/amdgpu.conf to avoid CPU offloading."
                 )
 
-        # 5. Configurar systemd override (prioridad mínima para no molestar al profesor)
+        # 5. Configure systemd override (lowest priority so desktop users are never impacted)
         override_conf = (
             "[Service]\n"
             f"{extra_service}"
@@ -667,7 +667,7 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull, forc
             "Nice=19\n"
             "IOSchedulingClass=idle\n"
         )
-        print(f"  [*] Configurando servicio systemd de Ollama (ctx={ctx_len}, FlashAttn=1, KV=q8_0, Nice=19)...")
+        print(f"  [*] Configuring Ollama systemd service (ctx={ctx_len}, FlashAttn=1, KV=q8_0, Nice=19)...")
         _, sys_err = _ssh_run_sudo(
             client,
             password,
@@ -676,9 +676,9 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull, forc
             timeout=60,
         )
         if sys_err:
-            print(f"  [!] Aviso configurando systemd: {sys_err}")
+            print(f"  [!] Warning configuring systemd: {sys_err}")
 
-        # 6. Verificar en los logs de Ollama si detectó la GPU tras el reinicio
+        # 6. Check Ollama logs to verify GPU backend detection after restart
         gpu_log, _ = _ssh_run_sudo(
             client,
             password,
@@ -686,46 +686,46 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull, forc
             timeout=15,
         )
         if gpu_log:
-            print("  [*] Detección de backend en Ollama:")
+            print("  [*] Ollama backend detection:")
             for line in gpu_log.splitlines():
                 print(f"      {line.strip()[-110:]}")
 
-        # 7. Iniciar descarga del modelo si pasó la comprobación
+        # 7. Start model pull in the background if checks passed
         if pull_allowed and model_to_pull:
-            print(f"  [*] Iniciando descarga en segundo plano de '{model_to_pull}' (log en /tmp/ollama_pull.log)...")
+            print(f"  [*] Starting background pull of '{model_to_pull}' (log at /tmp/ollama_pull.log)...")
             client.exec_command(f"nohup ollama pull {model_to_pull} >/tmp/ollama_pull.log 2>&1 &")
     finally:
         client.close()
 
-    # 8. Verificar acceso HTTP y registrar en nodes.json
+    # 8. Verify HTTP access and register in nodes.json
     discovered = cluster._probe_ollama_ip(ip, timeout=2.0)
     if discovered:
         added, updated = cluster.merge_discovered_nodes([discovered])
-        print(f"  [+] Ollama verificado en {ip}:11434 -> nodes.json (añadidos: {added or '-'}, actualizados: {updated or '-'})")
+        print(f"  [+] Ollama verified at {ip}:11434 -> nodes.json (added: {added or '-'}, updated: {updated or '-'})")
         return True
-    print(f"  [!] Ollama no respondió aún en {ip}:11434 (revisa firewall o espera unos segundos).")
+    print(f"  [!] Ollama did not respond yet at {ip}:11434 (check firewall or wait a few seconds).")
     return False
 
 
 def _classify_tier(ram_gb, gpu_type, simd="BASE", ram_bw=0.0):
-    """Clasifica el equipo distinguiendo GPU acelerada (NVIDIA/AMD) vs solo CPU (Intel/CPU)."""
+    """Classify host capability distinguishing accelerated GPU (NVIDIA/AMD) vs CPU-only (Intel/CPU)."""
     if gpu_type == "NVIDIA":
-        return "ALTO (GPU NVIDIA)"
+        return "HIGH (NVIDIA GPU)"
     if gpu_type == "AMD":
         if ram_gb >= 48 * 0.9:
-            return "ALTO (27B-35B)"
+            return "HIGH (27B-35B)"
         if ram_gb >= 24 * 0.9:
-            return "MEDIO (12B-14B)"
+            return "MEDIUM (12B-14B)"
         if ram_gb >= 12 * 0.9:
-            return "LIGERO (4B-8B)"
-        return "RAM BAJA"
+            return "LIGHT (4B-8B)"
+        return "LOW RAM"
 
-    # Intel iGPU / CPU-only: Ollama infiere en CPU, limitado por RAM BW y SIMD
+    # Intel iGPU / CPU-only: Ollama runs on CPU, bounded by RAM BW and SIMD
     if ram_gb < 12 * 0.9:
-        return "RAM BAJA"
+        return "LOW RAM"
     if simd in ("AVX2", "AVX512") and ram_bw >= 20.0 and ram_gb >= 16 * 0.9:
-        return "CPU MEDIO (7B-8B)"
-    return "CPU LIGERO (3B-4B)"
+        return "CPU MEDIUM (7B-8B)"
+    return "CPU LIGHT (3B-4B)"
 
 
 def cmd_nodes_scan_candidates(args):
@@ -737,7 +737,7 @@ def cmd_nodes_scan_candidates(args):
         else (cluster.DISCOVER_SUBNETS if cluster.DISCOVER_SUBNETS else auto_subnets)
     )
     if not subnets:
-        print("[!] No se detectaron subredes escaneables. Indica --subnet (ej. 192.168.1.0/24).")
+        print("[!] No scannable subnets detected. Specify --subnet (e.g. 192.168.1.0/24).")
         return
 
     candidate_ips = []
@@ -753,7 +753,7 @@ def cmd_nodes_scan_candidates(args):
                 seen.add(ip)
                 candidate_ips.append(ip)
 
-    print(f"[*] Buscando equipos con SSH (puerto 22) en: {', '.join(subnets)}...")
+    print(f"[*] Scanning for hosts with SSH (port 22) in: {', '.join(subnets)}...")
     ssh_ips = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
         for res in ex.map(_probe_ssh_port, candidate_ips):
@@ -762,57 +762,57 @@ def cmd_nodes_scan_candidates(args):
 
     ssh_ips.sort(key=lambda ip: tuple(int(x) for x in ip.split(".")))
     if not ssh_ips:
-        print("[-] No se encontró ningún equipo con SSH accesible en la subred.")
+        print("[-] No hosts with accessible SSH found on the subnet.")
         return
 
     username = args.user or cluster.SSH_USER
-    print(f"[*] Encontrados {len(ssh_ips)} equipos con SSH abierto. Inspeccionando hardware como '{username}'...")
-    password = getpass.getpass(f"Contraseña SSH para '{username}' (Enter para usar clave SSH): ")
+    print(f"[*] Found {len(ssh_ips)} hosts with open SSH. Inspecting hardware as '{username}'...")
+    password = getpass.getpass(f"SSH password for '{username}' (press Enter to use SSH key): ")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(ssh_ips))) as ex:
         results = list(ex.map(lambda ip: _inspect_candidate_ssh(paramiko, ip, username, password), ssh_ips))
 
     header = (
         f"{'IP':<16} {'HOSTNAME':<15} {'RAM':<6} {'RAM BW':<10} {'CPU':<11} "
-        f"{'GPU':<7} {'OLLAMA':<7} {'GAMA':<19} {'ESTADO'}"
+        f"{'GPU':<7} {'OLLAMA':<7} {'TIER':<19} {'STATUS'}"
     )
     print("\n" + header)
     print("-" * len(header))
 
-    aptos = []
+    eligible = []
     for r in results:
         if not r["ok"]:
             print(
                 f"{r['ip']:<16} {'-':<15} {'-':<6} {'-':<10} {'-':<11} "
-                f"{'-':<7} {'-':<7} {'-':<19} SIN ACCESO"
+                f"{'-':<7} {'-':<7} {'-':<19} NO ACCESS"
             )
             continue
         ram_str = f"{r['ram_gb']}G"
         bw_str = f"{r['ram_bw']:.1f} GB/s" if r["ram_bw"] > 0 else "-"
         cpu_str = f"{r['cores']}c {r['simd']}"
-        ol_str = "Sí" if r["ollama"] else "No"
-        gama = _classify_tier(r["ram_gb"], r["gpu_type"], r["simd"], r["ram_bw"])
+        ol_str = "Yes" if r["ollama"] else "No"
+        tier = _classify_tier(r["ram_gb"], r["gpu_type"], r["simd"], r["ram_bw"])
         meets_hw = (r["ram_gb"] >= args.min_ram * 0.9) or (r["gpu_type"] == "NVIDIA")
         if r["ollama"]:
-            estado = "YA INSTALADO"
+            status = "INSTALLED"
         elif meets_hw:
-            estado = "APTO"
-            aptos.append(r)
+            status = "ELIGIBLE"
+            eligible.append(r)
         else:
-            estado = "RAM BAJA"
+            status = "LOW RAM"
         print(
             f"{r['ip']:<16} {r['host'][:14]:<15} {ram_str:<6} {bw_str:<10} {cpu_str:<11} "
-            f"{r['gpu_type']:<7} {ol_str:<7} {gama:<19} {estado}"
+            f"{r['gpu_type']:<7} {ol_str:<7} {tier:<19} {status}"
         )
 
-    if aptos:
-        ips_str = " ".join(a["ip"] for a in aptos)
-        print(f"\n[+] {len(aptos)} equipo(s) APTO(s) sin Ollama (>= {args.min_ram} GB RAM o GPU NVIDIA): {ips_str}")
+    if eligible:
+        ips_str = " ".join(a["ip"] for a in eligible)
+        print(f"\n[+] {len(eligible)} ELIGIBLE host(s) without Ollama (>= {args.min_ram} GB RAM or NVIDIA GPU): {ips_str}")
         if args.provision:
             default_model = None if args.no_pull else (
                 args.model or (cluster.MODEL_SPECS[0][1][0] if cluster.MODEL_SPECS else cluster.MODEL_NAME)
             )
-            for a in aptos:
+            for a in eligible:
                 _provision_single_host(
                     paramiko,
                     a["ip"],
@@ -824,10 +824,10 @@ def cmd_nodes_scan_candidates(args):
                 )
             cluster.sync_nodes(wake_offline=False, quiet=False)
         else:
-            print("[*] Para instalar Ollama en ellos elige el modelo según su gama, por ejemplo:")
+            print("[*] To install Ollama on them, pick a model matching their tier, for example:")
             print(f"    ./llmctl nodes provision {ips_str} --model qwen3:8b")
     else:
-        print(f"\n[*] No se encontraron equipos nuevos aptos (>= {args.min_ram} GB RAM o GPU NVIDIA).")
+        print(f"\n[*] No new eligible hosts found (>= {args.min_ram} GB RAM or NVIDIA GPU).")
 
 
 def cmd_nodes_provision(args):
@@ -842,7 +842,7 @@ def cmd_nodes_provision(args):
         if t.lower() in nodes_by_name:
             ip = cluster.resolve_ip(nodes_by_name[t.lower()])
             if not ip:
-                print(f"[-] Nodo '{t}' está apagado o no responde.")
+                print(f"[-] Node '{t}' is offline or unreachable.")
                 continue
             if ip not in seen_ips:
                 seen_ips.add(ip)
@@ -853,11 +853,11 @@ def cmd_nodes_provision(args):
                 target_ips.append(t)
 
     if not target_ips:
-        print("[!] No hay objetivos accesibles para aprovisionar.")
+        print("[!] No reachable targets to provision.")
         sys.exit(1)
 
     username = args.user or cluster.SSH_USER
-    password = getpass.getpass(f"Contraseña SSH/sudo para '{username}' (Enter para usar clave SSH): ")
+    password = getpass.getpass(f"SSH/sudo password for '{username}' (press Enter to use SSH key): ")
     model_to_pull = None if args.no_pull else (
         args.model or (cluster.MODEL_SPECS[0][1][0] if cluster.MODEL_SPECS else cluster.MODEL_NAME)
     )
@@ -878,32 +878,32 @@ def cmd_nodes_provision(args):
 
 def cmd_models_list(_args):
     if cluster.MODEL_SPECS:
-        print("Modelos permitidos (.env):")
+        print("Allowed models (.env):")
         for pub, tags in cluster.MODEL_SPECS:
             print(f"  - {pub} <- {', '.join(tags)}")
     else:
-        print("Modo automático (.env): exponiendo todos los modelos instalados en los nodos activos.")
+        print("Auto mode (.env): exposing all models installed on active nodes.")
     print("")
     try:
         deps = cluster.get_litellm_models()
         if not deps:
-            print("Deployments activos en LiteLLM: ninguno.")
+            print("Active LiteLLM deployments: none.")
             return
-        print(f"Deployments activos en LiteLLM ({len(deps)}):")
+        print(f"Active LiteLLM deployments ({len(deps)}):")
         for d in deps:
             params = d.get("litellm_params", {})
             print(f"  - {d.get('model_name')} -> {params.get('model')} @ {params.get('api_base')}")
     except Exception as e:
-        print(f"[!] Error consultando LiteLLM: {e}")
+        print(f"[!] Error querying LiteLLM: {e}")
 
 
 def cmd_models_use(args):
     if args.all:
         _update_env_vars({"ALLOWED_MODELS": "", "OLLAMA_TARGET_MODELS": ""})
-        print("[+] .env actualizado: modo automático (se expondrán todos los modelos de los nodos activos).")
+        print("[+] .env updated: auto mode (all models on active nodes will be exposed).")
     else:
         if not args.model_name:
-            print("[!] Indica un nombre de modelo o usa --all.")
+            print("[!] Specify a model name or use --all.")
             sys.exit(1)
         tags = args.ollama_tags if args.ollama_tags else (
             [args.model_name] if ":" in args.model_name else [f"{args.model_name}:latest", args.model_name]
@@ -914,7 +914,7 @@ def cmd_models_use(args):
             "MODEL_NAME": args.model_name,
             "OLLAMA_TARGET_MODELS": ",".join(tags),
         })
-        print(f"[+] .env actualizado: solo '{args.model_name}' <- {', '.join(tags)}")
+        print(f"[+] .env updated: only '{args.model_name}' <- {', '.join(tags)}")
 
     subprocess.run([sys.executable, os.path.join(cluster.BASE_DIR, "update_nodes_ip.py")], check=False)
 
@@ -934,21 +934,21 @@ def cmd_models_add(args):
         specs.append((args.model_name, tags))
 
     _update_env_vars({"ALLOWED_MODELS": cluster.format_allowed_models(specs)})
-    action = "actualizado" if updated else "añadido"
-    print(f"[+] Modelo '{args.model_name}' ({', '.join(tags)}) {action} en ALLOWED_MODELS.")
+    action = "updated" if updated else "added"
+    print(f"[+] Model '{args.model_name}' ({', '.join(tags)}) {action} in ALLOWED_MODELS.")
     subprocess.run([sys.executable, os.path.join(cluster.BASE_DIR, "update_nodes_ip.py")], check=False)
 
 
 def cmd_models_drop(args):
     specs = [s for s in cluster.MODEL_SPECS if s[0] != args.model_name]
     if len(specs) == len(cluster.MODEL_SPECS):
-        print(f"[!] Modelo '{args.model_name}' no está en ALLOWED_MODELS.")
+        print(f"[!] Model '{args.model_name}' is not in ALLOWED_MODELS.")
         sys.exit(1)
     updates = {"ALLOWED_MODELS": cluster.format_allowed_models(specs)}
     if not specs:
         updates["OLLAMA_TARGET_MODELS"] = ""
     _update_env_vars(updates)
-    print(f"[+] Modelo '{args.model_name}' retirado de ALLOWED_MODELS.")
+    print(f"[+] Model '{args.model_name}' removed from ALLOWED_MODELS.")
     subprocess.run([sys.executable, os.path.join(cluster.BASE_DIR, "update_nodes_ip.py")], check=False)
 
 
@@ -958,7 +958,7 @@ def _select_nodes(target_name):
         return nodes
     matched = [n for n in nodes if n["name"].lower() == target_name.lower()]
     if not matched:
-        print(f"[!] Nodo '{target_name}' no encontrado en nodes.json.")
+        print(f"[!] Node '{target_name}' not found in nodes.json.")
         sys.exit(1)
     return matched
 
@@ -969,9 +969,9 @@ def cmd_models_pull(args):
     for n in nodes:
         ip = cluster.resolve_ip(n)
         if not ip:
-            print(f"[-] {n['name']}: apagado o no accesible.")
+            print(f"[-] {n['name']}: offline or unreachable.")
             continue
-        print(f"[*] Iniciando descarga de '{args.model}' en {n['name']} ({ip})...")
+        print(f"[*] Pulling '{args.model}' on {n['name']} ({ip})...")
         req = urllib.request.Request(
             f"http://{ip}:11434/api/pull",
             data=payload,
@@ -979,9 +979,9 @@ def cmd_models_pull(args):
         )
         try:
             with urllib.request.urlopen(req, timeout=3600):
-                print(f"[+] {n['name']}: descarga completada con éxito.")
+                print(f"[+] {n['name']}: pull completed successfully.")
         except Exception as e:
-            print(f"[!] {n['name']}: error al descargar ({e})")
+            print(f"[!] {n['name']}: pull error ({e})")
     cluster.sync_nodes(wake_offline=False, quiet=False)
 
 
@@ -998,7 +998,7 @@ def cmd_models_rm(args):
     for n in nodes:
         ip = cluster.resolve_ip(n)
         if not ip:
-            print(f"[-] {n['name']}: apagado o no accesible.")
+            print(f"[-] {n['name']}: offline or unreachable.")
             continue
         req = urllib.request.Request(
             f"http://{ip}:11434/api/delete",
@@ -1008,12 +1008,12 @@ def cmd_models_rm(args):
         )
         try:
             with urllib.request.urlopen(req, timeout=30):
-                print(f"[+] {n['name']} ({ip}): modelo '{args.model}' eliminado.")
+                print(f"[+] {n['name']} ({ip}): model '{args.model}' deleted.")
         except urllib.error.HTTPError as e:
             if e.code == 404:
-                print(f"[*] {n['name']} ({ip}): no tenía instalado '{args.model}'.")
+                print(f"[*] {n['name']} ({ip}): '{args.model}' was not installed.")
             else:
-                print(f"[!] {n['name']} ({ip}): error HTTP {e.code}")
+                print(f"[!] {n['name']} ({ip}): HTTP error {e.code}")
         except Exception as e:
             print(f"[!] {n['name']} ({ip}): error ({e})")
 
@@ -1030,104 +1030,104 @@ def cmd_warm(args):
 
 
 def build_parser():
-    p = argparse.ArgumentParser(prog="llmctl", description="Gestión del clúster LiteLLM + Ollama")
+    p = argparse.ArgumentParser(prog="llmctl", description="LiteLLM + Ollama cluster management CLI")
     sub = p.add_subparsers(dest="command", required=True)
 
-    sp_status = sub.add_parser("status", help="Muestra el estado en vivo de nodos Ollama y LiteLLM")
+    sp_status = sub.add_parser("status", help="Show live status of Ollama nodes and LiteLLM")
     sp_status.set_defaults(func=cmd_status)
 
-    sp_sync = sub.add_parser("sync", help="Sincroniza nodos activos con LiteLLM en caliente")
-    sp_sync.add_argument("--no-wol", action="store_true", help="No enviar Wake-on-LAN a nodos apagados")
+    sp_sync = sub.add_parser("sync", help="Hot-sync active nodes with LiteLLM")
+    sp_sync.add_argument("--no-wol", action="store_true", help="Do not send Wake-on-LAN to offline nodes")
     sp_sync.set_defaults(func=cmd_sync)
 
-    sp_wake = sub.add_parser("wake", help="Envía Wake-on-LAN a un nodo o a todos")
-    sp_wake.add_argument("target", nargs="?", default="all", help="Nombre del nodo o 'all'")
+    sp_wake = sub.add_parser("wake", help="Send Wake-on-LAN to one or all nodes")
+    sp_wake.add_argument("target", nargs="?", default="all", help="Node name or 'all'")
     sp_wake.set_defaults(func=cmd_wake)
 
     # nodes
-    sp_nodes = sub.add_parser("nodes", help="Gestionar nodos en nodes.json")
+    sp_nodes = sub.add_parser("nodes", help="Manage nodes in nodes.json")
     sub_nodes = sp_nodes.add_subparsers(dest="nodes_cmd", required=True)
 
-    sp_nl = sub_nodes.add_parser("list", help="Lista los nodos configurados")
+    sp_nl = sub_nodes.add_parser("list", help="List configured nodes")
     sp_nl.set_defaults(func=cmd_nodes_list)
 
-    sp_na = sub_nodes.add_parser("add", help="Añade o actualiza un nodo")
-    sp_na.add_argument("name", help="Nombre corto del nodo (ej. aula1-pc1)")
-    sp_na.add_argument("--ip", help="IP fija del nodo")
-    sp_na.add_argument("--mdns", help="Hostname mDNS (ej. aula1-pc1.local)")
-    sp_na.add_argument("--mac", help="Dirección MAC para ARP/WoL")
+    sp_na = sub_nodes.add_parser("add", help="Add or update a node")
+    sp_na.add_argument("name", help="Short node name (e.g. lab1-pc1)")
+    sp_na.add_argument("--ip", help="Static IP of the node")
+    sp_na.add_argument("--mdns", help="mDNS hostname (e.g. lab1-pc1.local)")
+    sp_na.add_argument("--mac", help="MAC address for ARP/WoL")
     sp_na.set_defaults(func=cmd_nodes_add)
 
-    sp_nr = sub_nodes.add_parser("rm", help="Elimina un nodo y sincroniza LiteLLM")
-    sp_nr.add_argument("name", help="Nombre del nodo a eliminar")
+    sp_nr = sub_nodes.add_parser("rm", help="Remove a node and sync LiteLLM")
+    sp_nr.add_argument("name", help="Name of the node to remove")
     sp_nr.set_defaults(func=cmd_nodes_rm)
 
-    sp_nd = sub_nodes.add_parser("discover", help="Autodescubre nodos Ollama en la red local")
-    sp_nd.add_argument("--subnet", help="Subred(es) CIDR separadas por coma (por defecto autodetectadas)")
-    sp_nd.add_argument("--add", action="store_true", help="Añadir automáticamente los nodos descubiertos a nodes.json y sincronizar")
-    sp_nd.add_argument("--include-local", action="store_true", help="Incluir también Ollama local de este mismo servidor")
+    sp_nd = sub_nodes.add_parser("discover", help="Auto-discover Ollama nodes on the local network")
+    sp_nd.add_argument("--subnet", help="Comma-separated CIDR subnet(s) (auto-detected by default)")
+    sp_nd.add_argument("--add", action="store_true", help="Automatically add discovered nodes to nodes.json and sync")
+    sp_nd.add_argument("--include-local", action="store_true", help="Also include local Ollama on this server")
     sp_nd.set_defaults(func=cmd_nodes_discover)
 
-    sp_nsc = sub_nodes.add_parser("scan-candidates", help="Escanea equipos por SSH para detectar candidatos aptos para Ollama")
-    sp_nsc.add_argument("--subnet", help="Subred(es) CIDR separadas por coma (por defecto autodetectadas)")
-    sp_nsc.add_argument("--min-ram", type=int, default=12, help="RAM mínima en GB para marcar como APTO (por defecto: 12)")
-    sp_nsc.add_argument("--user", help="Usuario SSH (por defecto SSH_USER de .env)")
-    sp_nsc.add_argument("--provision", action="store_true", help="Instalar Ollama automáticamente en los equipos marcados como APTO")
-    sp_nsc.add_argument("--model", help="Modelo Ollama a descargar si se usa --provision")
-    sp_nsc.add_argument("--no-pull", action="store_true", help="No iniciar ollama pull al aprovisionar")
-    sp_nsc.add_argument("--context", type=int, help="Forzar OLLAMA_CONTEXT_LENGTH específico (por defecto el máximo seguro)")
-    sp_nsc.add_argument("--force", action="store_true", help="Forzar descarga del modelo ignorando avisos de RAM/disco")
+    sp_nsc = sub_nodes.add_parser("scan-candidates", help="Scan hosts over SSH to find candidates suitable for Ollama")
+    sp_nsc.add_argument("--subnet", help="Comma-separated CIDR subnet(s) (auto-detected by default)")
+    sp_nsc.add_argument("--min-ram", type=int, default=12, help="Minimum RAM in GB to mark as ELIGIBLE (default: 12)")
+    sp_nsc.add_argument("--user", help="SSH username (default: SSH_USER from .env)")
+    sp_nsc.add_argument("--provision", action="store_true", help="Automatically install Ollama on ELIGIBLE hosts")
+    sp_nsc.add_argument("--model", help="Ollama model to pull when using --provision")
+    sp_nsc.add_argument("--no-pull", action="store_true", help="Skip ollama pull during provisioning")
+    sp_nsc.add_argument("--context", type=int, help="Force a specific OLLAMA_CONTEXT_LENGTH (default: max safe)")
+    sp_nsc.add_argument("--force", action="store_true", help="Force model pull ignoring RAM/disk warnings")
     sp_nsc.set_defaults(func=cmd_nodes_scan_candidates)
 
-    sp_np = sub_nodes.add_parser("provision", help="Instala y configura Ollama + GPU en uno, varios o todos ('all') los equipos por SSH")
-    sp_np.add_argument("targets", nargs="+", help="IP(s), nombre(s) de nodo o 'all' para reconfigurar todos los nodos activos")
-    sp_np.add_argument("--user", help="Usuario SSH (por defecto SSH_USER de .env)")
-    sp_np.add_argument("--model", help="Modelo Ollama a descargar tras instalar (por defecto el de .env)")
-    sp_np.add_argument("--no-pull", action="store_true", help="Configurar/actualizar Ollama sin descargar modelo todavía")
-    sp_np.add_argument("--context", type=int, help="Forzar OLLAMA_CONTEXT_LENGTH específico (por defecto el máximo seguro)")
-    sp_np.add_argument("--force", action="store_true", help="Forzar descarga del modelo ignorando avisos de RAM/disco")
+    sp_np = sub_nodes.add_parser("provision", help="Install and configure Ollama + GPU on one, several, or all ('all') hosts over SSH")
+    sp_np.add_argument("targets", nargs="+", help="IP(s), node name(s), or 'all' to reconfigure all active nodes")
+    sp_np.add_argument("--user", help="SSH username (default: SSH_USER from .env)")
+    sp_np.add_argument("--model", help="Ollama model to pull after install (default: from .env)")
+    sp_np.add_argument("--no-pull", action="store_true", help="Configure/update Ollama without pulling a model yet")
+    sp_np.add_argument("--context", type=int, help="Force a specific OLLAMA_CONTEXT_LENGTH (default: max safe)")
+    sp_np.add_argument("--force", action="store_true", help="Force model pull ignoring RAM/disk warnings")
     sp_np.set_defaults(func=cmd_nodes_provision)
 
     # models
-    sp_models = sub.add_parser("models", help="Gestionar modelos del clúster")
+    sp_models = sub.add_parser("models", help="Manage cluster models")
     sub_models = sp_models.add_subparsers(dest="models_cmd", required=True)
 
-    sp_ml = sub_models.add_parser("list", help="Muestra la política de modelos y deployments activos")
+    sp_ml = sub_models.add_parser("list", help="Show model policy and active deployments")
     sp_ml.set_defaults(func=cmd_models_list)
 
-    sp_mu = sub_models.add_parser("use", help="Deja solo un modelo expuesto en LiteLLM (o --all) y sincroniza")
-    sp_mu.add_argument("--all", action="store_true", help="Exponer todos los modelos instalados en los nodos")
-    sp_mu.add_argument("model_name", nargs="?", help="Nombre público en LiteLLM (ej. qwen4)")
-    sp_mu.add_argument("ollama_tags", nargs="*", help="Tags equivalentes en Ollama (ej. qwen4:latest qwen4:35b-a3b)")
+    sp_mu = sub_models.add_parser("use", help="Expose only one model in LiteLLM (or --all) and sync")
+    sp_mu.add_argument("--all", action="store_true", help="Expose all models installed on nodes")
+    sp_mu.add_argument("model_name", nargs="?", help="Public alias in LiteLLM (e.g. qwen4)")
+    sp_mu.add_argument("ollama_tags", nargs="*", help="Matching Ollama tags (e.g. qwen4:latest qwen4:35b-a3b)")
     sp_mu.set_defaults(func=cmd_models_use)
 
-    sp_ma = sub_models.add_parser("add", help="Añade un modelo/perfil adicional a ALLOWED_MODELS y sincroniza")
-    sp_ma.add_argument("model_name", help="Nombre público en LiteLLM (ej. qwen-lite)")
-    sp_ma.add_argument("ollama_tags", nargs="*", help="Tags equivalentes en Ollama (ej. qwen3:8b qwen2.5:7b)")
+    sp_ma = sub_models.add_parser("add", help="Add an additional model/profile to ALLOWED_MODELS and sync")
+    sp_ma.add_argument("model_name", help="Public alias in LiteLLM (e.g. qwen-lite)")
+    sp_ma.add_argument("ollama_tags", nargs="*", help="Matching Ollama tags (e.g. qwen3:8b qwen2.5:7b)")
     sp_ma.set_defaults(func=cmd_models_add)
 
-    sp_mdr = sub_models.add_parser("drop", help="Retira un modelo de ALLOWED_MODELS (sin borrarlo de Ollama) y sincroniza")
-    sp_mdr.add_argument("model_name", help="Nombre público del modelo a retirar")
+    sp_mdr = sub_models.add_parser("drop", help="Remove a model from ALLOWED_MODELS (without deleting it from Ollama) and sync")
+    sp_mdr.add_argument("model_name", help="Public alias of the model to remove")
     sp_mdr.set_defaults(func=cmd_models_drop)
 
-    sp_mp = sub_models.add_parser("pull", help="Descarga un modelo en un nodo o en todos")
-    sp_mp.add_argument("target", help="Nombre del nodo o 'all'")
-    sp_mp.add_argument("model", help="Nombre del modelo en Ollama")
+    sp_mp = sub_models.add_parser("pull", help="Pull a model on one or all nodes")
+    sp_mp.add_argument("target", help="Node name or 'all'")
+    sp_mp.add_argument("model", help="Ollama model name")
     sp_mp.set_defaults(func=cmd_models_pull)
 
-    sp_md = sub_models.add_parser("distribute", help="Descarga 1 vez de Internet y replica por LAN")
-    sp_md.add_argument("model", help="Nombre del modelo en Ollama")
+    sp_md = sub_models.add_parser("distribute", help="Download once from the Internet and replicate over LAN")
+    sp_md.add_argument("model", help="Ollama model name")
     sp_md.set_defaults(func=cmd_models_distribute)
 
-    sp_mr = sub_models.add_parser("rm", help="Elimina un modelo de Ollama en un nodo o en todos")
-    sp_mr.add_argument("target", help="Nombre del nodo o 'all'")
-    sp_mr.add_argument("model", help="Nombre exacto del modelo en Ollama a borrar")
+    sp_mr = sub_models.add_parser("rm", help="Delete an Ollama model on one or all nodes")
+    sp_mr.add_argument("target", help="Node name or 'all'")
+    sp_mr.add_argument("model", help="Exact Ollama model name to delete")
     sp_mr.set_defaults(func=cmd_models_rm)
 
     # warm
-    sp_warm = sub.add_parser("warm", help="Mantiene el modelo cargado en RAM/VRAM")
-    sp_warm.add_argument("model", nargs="?", help="Modelo en Ollama (por defecto el configurado en .env)")
-    sp_warm.add_argument("--daemon", action="store_true", help="Ejecutar periódicamente en bucle")
+    sp_warm = sub.add_parser("warm", help="Keep the model loaded in RAM/VRAM")
+    sp_warm.add_argument("model", nargs="?", help="Ollama model (default: configured in .env)")
+    sp_warm.add_argument("--daemon", action="store_true", help="Run periodically in a loop")
     sp_warm.set_defaults(func=cmd_warm)
 
     return p

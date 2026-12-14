@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-keep_warm_nodes.py - Mantiene el modelo cargado en la RAM/VRAM de los
-nodos Ollama activos para evitar timeouts por carga en frío (cold load),
-pidiendo 1 token periódicamente en cada nodo.
+keep_warm_nodes.py - Keeps the model loaded in RAM/VRAM across active
+Ollama nodes to avoid cold-load timeouts by requesting 1 token periodically
+from each node.
 
-Uso:
-  python3 keep_warm_nodes.py [modelo]          # modo one-shot
-  python3 keep_warm_nodes.py --daemon [modelo] # una vez cada INTERVAL_MIN min
+Usage:
+  python3 keep_warm_nodes.py [model]          # one-shot mode
+  python3 keep_warm_nodes.py --daemon [model] # run every INTERVAL_MIN minutes
 """
 import json
 import sys
@@ -38,10 +38,10 @@ def keep_warm_node(node_name: str, host: str, model: str) -> bool:
     try:
         with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
             resp.read()
-        print(f"[+] {node_name:12s} ({host}): modelo listo ({time.time()-t0:.1f}s)")
+        print(f"[+] {node_name:12s} ({host}): model ready ({time.time()-t0:.1f}s)")
         return True
     except urllib.error.URLError as e:
-        print(f"[x] {node_name:12s} ({host}): no accesible ({e.reason})")
+        print(f"[x] {node_name:12s} ({host}): unreachable ({e.reason})")
         return False
     except Exception as e:
         print(f"[!] {node_name:12s} ({host}): error ({e})")
@@ -49,13 +49,13 @@ def keep_warm_node(node_name: str, host: str, model: str) -> bool:
 
 
 def run_once(model: str) -> None:
-    print(f"[*] Manteniendo caliente '{model}' en {len(NODES)} nodos configurados...")
+    print(f"[*] Keeping '{model}' warm across {len(NODES)} configured nodes...")
     results = {}
     for node in NODES:
         name = node["name"]
         ip = resolve_ip(node)
         if not ip:
-            print(f"[-] {name:12s}: apagado o no accesible")
+            print(f"[-] {name:12s}: offline or unreachable")
             results[name] = False
             continue
         results[name] = keep_warm_node(name, ip, model)
@@ -70,13 +70,13 @@ def main() -> None:
     model = args[0] if args else DEFAULT_MODEL
 
     if daemon:
-        print(f"[*] Daemon: warm-up de '{model}' cada {INTERVAL_MIN} min (Ctrl+C para salir)")
+        print(f"[*] Daemon: warming up '{model}' every {INTERVAL_MIN} min (Ctrl+C to stop)")
         try:
             while True:
                 run_once(model)
                 time.sleep(INTERVAL_MIN * 60)
         except KeyboardInterrupt:
-            print("\n[*] Detenido por el usuario.")
+            print("\n[*] Stopped by user.")
     else:
         run_once(model)
 

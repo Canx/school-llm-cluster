@@ -1,182 +1,184 @@
-# school-llm-cluster — IA Local para Centros Educativos (LiteLLM + Ollama)
+🌐 **English** | [Español](README.es.md)
 
-Solución lista para desplegar en un servidor del centro que convierte los ordenadores disponibles de aulas, departamentos o seminarios en un **servicio de Inteligencia Artificial privado, gratuito y centralizado**, compatible con la API estándar de OpenAI.
+# school-llm-cluster — Local AI Cluster for Schools & Campuses (LiteLLM + Ollama)
+
+Turnkey solution ready to deploy on a school server that turns available classroom, lab, or department PCs into a **private, zero-cost, centralized Artificial Intelligence service**, fully compatible with the standard OpenAI API.
 
 ---
 
-## ¿Por qué montar un servidor LiteLLM en un centro?
+## Why run a LiteLLM cluster in a school?
 
-Muchos centros ya tienen decenas de ordenadores con 16, 32 o 64 GB de RAM (o alguna GPU/APU) que pasan gran parte del día infrautilizados. Con este proyecto puedes agruparlos bajo **una única dirección interna** (`http://<tu-servidor>:4000/v1`) y ofrecer IA a toda la comunidad educativa sin depender de suscripciones ni enviar datos fuera del centro:
+Most schools already have dozens of PCs with 16, 32, or 64 GB of RAM (or GPUs/APUs) sitting idle for much of the day. With this project you can pool them behind **a single internal URL** (`http://<your-server>:4000/v1`) and provide AI to the entire school community without per-seat subscriptions or sending data off-campus:
 
-- **Privacidad y RGPD**: las conversaciones, exámenes, adaptaciones curriculares o código del alumnado **no salen de la red local del instituto**.
-- **Coste cero en tokens**: aprovechas el hardware que ya tiene el centro en lugar de pagar licencias por usuario.
-- **Una sola URL para todas las herramientas**: al hablar el estándar de OpenAI, puedes conectar directamente:
-  - Portales o chats propios del centro (p. ej. Open WebUI, LibreChat o plataformas internas).
-  - Asistentes docentes para Moodle/Aules compatibles con la API de OpenAI, como [**EvaPocket**](https://www.evagrade.com/) (Windows, Linux y Android).
-  - Extensiones de programación en ciclos de FP (Continue, Cline, Aider en VS Code).
-  - Plugins de Moodle, Nextcloud, flujos de automatización o asistentes para departamentos.
-- **Control desde panel web (`/ui`)**: crea API keys independientes por departamento, aula o aplicación, limita peticiones por minuto y consulta estadísticas de uso.
-- **Escala de forma elástica y sin cortes**: cuando se encienden los equipos de un aula, se incorporan automáticamente al balanceo en caliente; cuando se apagan, salen solos **sin interrumpir los chats que estén en curso** en otros equipos.
-- **Combinable con modelos en la nube**: si en algún momento quieres añadir un modelo externo (Gemini, OpenAI, Anthropic…) junto a los locales, puedes darlo de alta desde `/ui` sin tocar la configuración de los clientes ni del clúster.
+- **Privacy & GDPR/FERPA compliance**: student chats, exams, curriculum adaptations, and code **never leave the school's local network**.
+- **Zero token cost**: repurpose existing school hardware instead of paying recurring API or user licenses.
+- **One URL for every tool**: because it speaks the standard OpenAI API, you can connect:
+  - Self-hosted school chat portals (e.g. Open WebUI, LibreChat, or internal web apps).
+  - OpenAI-compatible teaching assistants for Moodle, such as [**EvaPocket**](https://www.evagrade.com/en.html) (Windows, Linux & Android).
+  - Coding extensions for CS / vocational training labs (Continue, Cline, Aider in VS Code).
+  - Moodle plugins, Nextcloud, automation workflows, or department assistants.
+- **Web admin dashboard (`/ui`)**: issue separate virtual API keys per department, classroom, or app, enforce rate limits, and view usage analytics.
+- **Elastic, zero-downtime scaling**: when classroom PCs are turned on, they join the load balancer hot; when they are powered off, they drop out automatically **without interrupting active chats** on other nodes.
+- **Hybrid cloud support**: if you ever want to add an external cloud model (Gemini, OpenAI, Anthropic…) alongside local models, you can register it from `/ui` without touching client or cluster configuration.
 
 ```text
-  Chats del centro / Open WebUI / EvaPocket (Moodle) / VS Code
+  School Chats / Open WebUI / EvaPocket (Moodle) / VS Code
                         │
-                        ▼  (1 única URL: http://<servidor>:4000/v1)
+                        ▼  (Single URL: http://<server>:4000/v1)
         ┌───────────────────────────────┐
-        │   LiteLLM Proxy + PostgreSQL  │  ← Panel /ui, claves, límites, /metrics/
-        │   + servicio node-sync (auto) │  ← Detecta altas/bajas cada 2 min sin cortes
+        │   LiteLLM Proxy + PostgreSQL  │  ← /ui dashboard, keys, limits, /metrics/
+        │   + node-sync service (auto)  │  ← Detects joins/leaves every 2 min live
         └───────────────────────────────┘
              │          │          │
              ▼          ▼          ▼
-        [PC Aula 1] [PC Dep. 2] [PC GPU]   ← Equipos con Ollama en la red local
-        (modelo 8B) (modelo 35B)(modelo 35B)
+        [Lab PC 1] [Dept PC 2] [GPU PC]    ← Ollama nodes on the local network
+        (8B model) (35B model)(35B model)
 ```
 
 ---
 
-## Pensado para convivir con el día a día del centro
+## Built to coexist with everyday school use
 
-- **No molesta al profesorado que esté usando el equipo**: al aprovisionar un PC con `./llmctl nodes provision`, Ollama se configura con prioridad mínima de CPU y disco (`Nice=19`, `IOSchedulingClass=idle`), 1 petición simultánea por PC, contexto adaptado a su RAM y liberación automática de memoria tras 5 minutos sin uso.
-- **Protección de RAM y disco**: antes de descargar un modelo, el sistema reserva 6 GB de RAM para el sistema operativo y navegador del profesor y exige 10 GB libres extra en disco.
-- **Hardware heterogéneo (varios perfiles de modelo)**: puedes servir un modelo grande (p. ej. `qwen4`) en los equipos potentes de 64 GB / GPU y un modelo ligero (p. ej. `qwen-lite` con `qwen3:8b`) en los equipos de 16–32 GB de departamentos o conserjería.
-- **Sin `crontab` ni tareas manuales en el servidor**: todo corre en Docker Compose (PostgreSQL + LiteLLM + `node-sync`).
-
----
-
-## Requisitos
-
-**En el servidor central** (vale un PC modesto o una VM Linux):
-- Debian/Ubuntu (o cualquier Linux) con **Docker** y **Docker Compose v2**.
-- **Python 3** (solo biblioteca estándar para el uso diario).
-- *(Opcional)* `pip install paramiko` únicamente si vas a usar el escáner SSH (`scan-candidates`) y el instalador remoto (`provision`).
-
-**En los nodos de inferencia** (los PCs que ejecutan los modelos):
-- Equipos Linux en la misma red local (recomendado ≥ 16 GB de RAM para modelos ligeros 4B–8B, o ≥ 32–64 GB / GPU dedicada o APU AMD Radeon para modelos grandes).
+- **Never gets in the way of teachers using the PC**: when provisioning a machine with `./llmctl nodes provision`, Ollama is configured with lowest CPU and I/O priority (`Nice=19`, `IOSchedulingClass=idle`), 1 concurrent request per PC, context size tailored to its RAM, and automatic memory unload after 5 minutes idle.
+- **RAM and disk safeguards**: before pulling a model, the system reserves 6 GB of RAM for the OS and browser and requires 10 GB of extra free disk space.
+- **Heterogeneous hardware (multiple model profiles)**: serve a large model (e.g. `qwen4`) on 64 GB / GPU workstations and a lightweight model (e.g. `qwen-lite` with `qwen3:8b`) on 16–32 GB department or classroom PCs.
+- **No `crontab` or manual server scripts**: everything runs inside Docker Compose (PostgreSQL + LiteLLM + `node-sync`).
 
 ---
 
-## Puesta en marcha en 3 pasos
+## Requirements
 
-### Paso 1. Instalar el servidor central
+**On the central server** (any modest PC or Linux VM works):
+- Debian/Ubuntu (or any Linux) with **Docker** and **Docker Compose v2**.
+- **Python 3** (standard library only for daily use).
+- *(Optional)* `pip install paramiko` only if you plan to use the SSH hardware scanner (`scan-candidates`) and remote installer (`provision`).
+
+**On inference nodes** (the PCs running the models):
+- Linux machines on the same LAN (recommended ≥ 16 GB RAM for lightweight 4B–8B models, or ≥ 32–64 GB / dedicated GPU or AMD Radeon APU for larger models).
+
+---
+
+## Quick start in 3 steps
+
+### Step 1. Install the central server
 ```bash
 git clone https://github.com/Canx/school-llm-cluster.git
 cd school-llm-cluster
 ./install.sh
 ```
-El instalador genera automáticamente contraseñas seguras en `.env`, crea los ficheros base, levanta los 3 contenedores (`litellm-db`, `litellm` y `node-sync`) y te ofrece escanear la red.
+The installer automatically generates strong secrets in `.env`, creates the base config files, starts the 3 containers (`litellm-db`, `litellm`, and `node-sync`), and offers to scan your LAN.
 
-### Paso 2. Encontrar e incorporar equipos del centro
+### Step 2. Discover and onboard school PCs
 
-**Si ya tienes PCs con Ollama instalado en red:**
+**If you already have PCs running Ollama on the network:**
 ```bash
 ./llmctl nodes discover --add
 ```
-Detecta automáticamente su IP, su nombre `.local` y su MAC (para Wake-on-LAN), los guarda en `nodes.json` y los activa en LiteLLM al instante.
+Automatically detects each node's IP, `.local` hostname, and MAC address (for Wake-on-LAN), saves them to `nodes.json`, and activates them in LiteLLM immediately.
 
-**Si quieres buscar qué PCs del centro sirven para instalar Ollama:**
+**If you want to find which school PCs are suitable for Ollama:**
 ```bash
 ./llmctl nodes scan-candidates
 ```
-Escanea la subred por SSH, mide RAM, **ancho de banda de memoria**, CPU (`AVX2`/`AVX512`) y GPU (NVIDIA / AMD / Intel), y te indica qué gama de modelos soporta cada equipo (`ALTO`, `MEDIO`, `CPU MEDIO 7B-8B`, `CPU LIGERO 3B-4B` o `RAM BAJA`).
+Scans the subnet over SSH, benchmarks RAM, **memory bandwidth**, CPU (`AVX2`/`AVX512`), and GPU (NVIDIA / AMD / Intel), and classifies what model tier each machine can run (`HIGH`, `MEDIUM`, `CPU MEDIUM 7B-8B`, `CPU LIGHT 3B-4B`, or `LOW RAM`).
 
-Para instalar y configurar Ollama automáticamente en los equipos que elijas:
+To install and configure Ollama remotely on the chosen PCs:
 ```bash
-# Ejemplo en un equipo potente (64 GB / GPU)
+# Example on a high-memory / GPU workstation (64 GB / GPU)
 ./llmctl nodes provision 192.168.1.40 --model qwen4:latest
 
-# Ejemplo en equipos de 16-32 GB (Intel / CPU)
+# Example on 16-32 GB classroom PCs (Intel / CPU)
 ./llmctl nodes provision 192.168.1.51 192.168.1.52 --model qwen3:8b
 ```
 
-### Paso 3. Comprobar que todo funciona
+### Step 3. Verify everything is running
 ```bash
 ./llmctl status
 ```
-Verás en una tabla qué nodos están encendidos, qué modelo tienen cargado en memoria y cuántos deployments tiene activos LiteLLM.
+Displays a table showing which nodes are online, which model is loaded in memory, and how many active deployments LiteLLM has registered.
 
 ---
 
-## Conexión de aplicaciones del centro
+## Connecting school applications
 
-Conecta cualquier cliente compatible con OpenAI usando:
-- **Base URL**: `http://<ip-del-servidor>:4000/v1`
-- **API Key**: crea una clave virtual en el panel web `http://<ip-del-servidor>:4000/ui` (usuario `admin`, contraseña en `.env`).
-- **Modelo**: el nombre público configurado (p. ej. `qwen4` o `qwen-lite`).
+Connect any OpenAI-compatible client using:
+- **Base URL**: `http://<server-ip>:4000/v1`
+- **API Key**: create a virtual key in the web UI `http://<server-ip>:4000/ui` (user `admin`, password in `.env`).
+- **Model**: the configured public model alias (e.g. `qwen4` or `qwen-lite`).
 
-| Endpoint | Uso |
+| Endpoint | Purpose |
 | :--- | :--- |
-| `/v1/chat/completions` | API compatible con OpenAI para chats y apps |
-| `/ui` | Panel web de administración (claves, usuarios, cuotas, modelos externos) |
-| `/model/info` | Nodos y modelos activos en este momento |
-| `/metrics/` | Métricas Prometheus (`litellm_in_flight_requests`, `litellm_deployment_state`) con cabecera `Authorization: Bearer <KEY>` |
+| `/v1/chat/completions` | OpenAI-compatible API for chats and apps |
+| `/ui` | Web admin dashboard (keys, users, rate limits, external models) |
+| `/model/info` | Currently active nodes and models |
+| `/metrics/` | Prometheus metrics (`litellm_in_flight_requests`, `litellm_deployment_state`) with `Authorization: Bearer <KEY>` header |
 
-### Ejemplos de clientes listos para conectar
+### Ready-to-connect client examples
 
-- **Chat web del centro (Open WebUI / LibreChat)**: configura `OPENAI_API_BASE_URL=http://<ip-del-servidor>:4000/v1` y una API Key generada en `/ui`.
-- **Programación en FP (VS Code + Continue / Cline / Aider)**: añade un proveedor `OpenAI-compatible` apuntando a `http://<ip-del-servidor>:4000/v1`.
-- **Seguimiento y corrección en Moodle ([EvaPocket](https://www.evagrade.com/))** *(proyecto hermano para Windows, Linux y Android)*: permite al profesorado consultar entregas, generar rúbricas y corregir tareas de Moodle/Aules directamente contra el clúster local del centro con privacidad 100% RGPD. Solo hay que configurar un proveedor **OpenAI-compatible** en *Ajustes → IA* con la Base URL `http://<ip-del-servidor>:4000/v1`, la API Key del panel `/ui` y el nombre del modelo.
+- **School web chat (Open WebUI / LibreChat)**: set `OPENAI_API_BASE_URL=http://<server-ip>:4000/v1` and an API key created in `/ui`.
+- **CS / coding classes (VS Code + Continue / Cline / Aider)**: add an `OpenAI-compatible` provider pointing to `http://<server-ip>:4000/v1`.
+- **Moodle tracking & grading ([EvaPocket](https://www.evagrade.com/en.html))** *(sister project for Windows, Linux & Android)*: lets teachers check submissions, generate rubrics, and grade Moodle assignments directly against the school's local cluster with 100% GDPR privacy. Just add an **OpenAI-compatible** provider in *Settings → AI* with Base URL `http://<server-ip>:4000/v1`, an API key from `/ui`, and the model alias.
 
 ---
 
-## Gestión diaria con `./llmctl`
+## Daily management with `./llmctl`
 
-Toda la administración del clúster se hace desde un único comando:
+All cluster operations are handled through a single CLI:
 
 ```bash
-# Estado general del clúster y de LiteLLM
+# Overall cluster and LiteLLM status
 ./llmctl status
 
-# Gestión de nodos
-./llmctl nodes list                                   # ver nodos registrados en nodes.json
-./llmctl nodes discover --add                         # detectar nodos Ollama en la LAN y añadirlos
-./llmctl nodes scan-candidates [--subnet 10.0.0.0/24] # evaluar hardware de PCs por SSH
-./llmctl nodes provision <ip|nodo|all...> [--model <modelo>] [--no-pull] [--context <N>]  # instalar/reconfigurar Ollama + GPU + contexto máximo seguro
-./llmctl nodes add aula1-pc1 --mdns aula1-pc1.local --mac aa:bb:cc:dd:ee:ff
-./llmctl nodes rm aula1-pc1
+# Node management
+./llmctl nodes list                                   # list nodes registered in nodes.json
+./llmctl nodes discover --add                         # detect Ollama nodes on LAN and add them
+./llmctl nodes scan-candidates [--subnet 10.0.0.0/24] # benchmark candidate PCs over SSH
+./llmctl nodes provision <ip|node|all...> [--model <model>] [--no-pull] [--context <N>]  # install/configure Ollama + GPU + max safe context
+./llmctl nodes add lab1-pc1 --mdns lab1-pc1.local --mac aa:bb:cc:dd:ee:ff
+./llmctl nodes rm lab1-pc1
 
-# Gestión de modelos (soporta varios perfiles para hardware mixto)
+# Model management (supports multiple profiles for mixed hardware)
 ./llmctl models list
-./llmctl models use qwen4 qwen4:latest qwen4:35b-a3b  # exponer solo qwen4
-./llmctl models add qwen-lite qwen3:8b qwen2.5:7b     # añadir perfil ligero para PCs de 16-32 GB
-./llmctl models drop qwen-lite                        # retirar perfil sin borrarlo de los PCs
-./llmctl models use --all                             # exponer todos los modelos instalados
-./llmctl models distribute qwen4:latest               # descargar 1 vez de Internet y copiar por LAN
-./llmctl models pull all qwen3:8b                     # descargar en todos los nodos activos
-./llmctl models rm all qwen3.6:latest                 # borrar modelos viejos y liberar disco
+./llmctl models use qwen4 qwen4:latest qwen4:35b-a3b  # expose only qwen4
+./llmctl models add qwen-lite qwen3:8b qwen2.5:7b     # add lightweight profile for 16-32 GB PCs
+./llmctl models drop qwen-lite                        # remove profile without deleting files on PCs
+./llmctl models use --all                             # expose all installed models
+./llmctl models distribute qwen4:latest               # download once from the Internet and copy over LAN
+./llmctl models pull all qwen3:8b                     # pull a model on all active nodes
+./llmctl models rm all qwen3.6:latest                 # delete old models to free disk space
 
-# Utilidades
-./llmctl sync                                         # forzar sincronización inmediata en caliente
-./llmctl wake all                                     # despertar nodos por Wake-on-LAN
-./llmctl warm --daemon                                # mantener el modelo caliente en memoria
-docker compose logs -f node-sync                      # ver registro del sincronizador automático
+# Utilities
+./llmctl sync                                         # force an immediate hot sync
+./llmctl wake all                                     # wake nodes via Wake-on-LAN
+./llmctl warm --daemon                                # keep the model warm in memory
+docker compose logs -f node-sync                      # follow the auto-sync service logs
 ```
 
 ---
 
-## Preguntas frecuentes
+## FAQ
 
-**¿Qué pasa si se apaga un PC de un aula en mitad de una clase?**
-LiteLLM reintenta automáticamente la petición en otro nodo disponible (`num_retries: 3`, `routing_strategy: "least-busy"`) y en el siguiente ciclo de `node-sync` (cada 2 minutos por defecto) lo retira del balanceo sin reiniciar el servidor ni cortar a los demás usuarios.
+**What happens if a classroom PC is turned off in the middle of a class?**
+LiteLLM automatically retries the request on another available node (`num_retries: 3`, `routing_strategy: "least-busy"`), and on the next `node-sync` cycle (every 2 minutes by default) removes it from the pool without restarting the server or interrupting other users.
 
-**¿El sistema despierta solos los ordenadores de los profesores?**
-No por defecto (`SYNC_WOL=false` en `.env`). Solo se envían paquetes Wake-on-LAN si ejecutas `./llmctl wake <nodo>` a mano o si activas explícitamente `SYNC_WOL=true`.
+**Does the system automatically wake up teachers' PCs?**
+No by default (`SYNC_WOL=false` in `.env`). Wake-on-LAN packets are only sent when you explicitly run `./llmctl wake <node>` or set `SYNC_WOL=true`.
 
-**¿Cómo actualizo el servidor más adelante sin perder mi configuración?**
-Ejecuta `git pull` seguido de `docker compose pull && docker compose up -d`. Tus archivos locales (`.env`, `nodes.json` y `config.yaml`) y la base de datos de PostgreSQL se conservan intactos.
+**How do I update the server later without losing my configuration?**
+Run `git pull` followed by `docker compose pull && docker compose up -d`. Your local files (`.env`, `nodes.json`, `config.yaml`) and PostgreSQL database remain intact.
 
 ---
 
-## Archivos principales
+## Key files
 
 ```text
-├── docker-compose.yml      # Stack completo: LiteLLM + PostgreSQL 16 + node-sync
-├── install.sh              # Instalador rápido con generación automática de claves
-├── llmctl                  # CLI unificado para gestionar nodos, hardware y modelos
-├── .env.example            # Plantilla de variables de entorno
-├── nodes.example.json      # Plantilla de nodos Ollama
-├── config.example.yaml     # Configuración base de LiteLLM (least-busy + Prometheus)
-├── update_nodes_ip.py      # Motor de descubrimiento LAN y sincronización en caliente
-├── distribute_model.py     # Replicación de modelos por LAN Gigabit (1 descarga de Internet)
-└── keep_warm_nodes.py      # Warm-up periódico para evitar cargas en frío
+├── docker-compose.yml      # Full stack: LiteLLM + PostgreSQL 16 + node-sync
+├── install.sh              # Quick installer with automatic secret generation
+├── llmctl                  # Unified CLI to manage nodes, hardware, and models
+├── .env.example            # Environment variables template
+├── nodes.example.json      # Ollama nodes template
+├── config.example.yaml     # Base LiteLLM config (least-busy + Prometheus)
+├── update_nodes_ip.py      # LAN discovery and hot-sync engine
+├── distribute_model.py     # Gigabit LAN model replication (single Internet download)
+└── keep_warm_nodes.py      # Periodic warm-up to avoid cold-load delays
 ```

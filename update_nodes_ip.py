@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-update_nodes_ip.py - Descubre los nodos Ollama activos en la red local (IP fija,
-mDNS/Avahi o tabla ARP por MAC), envía Wake-on-LAN a los apagados y sincroniza
-los deployments en LiteLLM EN CALIENTE mediante la API (/model/new y /model/delete),
-sin reiniciar el contenedor ni cortar sesiones activas.
+update_nodes_ip.py - Discovers active Ollama nodes on the local network (static IP,
+mDNS/Avahi, or ARP table by MAC), optionally sends Wake-on-LAN to offline nodes,
+and hot-syncs LiteLLM deployments via its API (/model/new and /model/delete)
+without restarting the container or interrupting active sessions.
 
-Configuración:
-  - .env       (claves, puerto LiteLLM, modelo objetivo, contexto y red WoL)
-  - nodes.json (lista de nodos Ollama del clúster)
+Configuration:
+  - .env       (keys, LiteLLM port, target models, context length, and WoL network)
+  - nodes.json (list of Ollama nodes in the cluster)
 """
 import concurrent.futures
 import ipaddress
@@ -32,7 +32,7 @@ MANAGED_ID_PREFIX = "cluster::"
 
 
 def load_dotenv(path=ENV_FILE):
-    """Carga variables KEY=VALUE desde .env sin sobreescribir las ya presentes en el entorno."""
+    """Load KEY=VALUE variables from .env without overriding existing environment variables."""
     if not os.path.exists(path):
         return
     with open(path, "r", encoding="utf-8") as f:
@@ -47,18 +47,18 @@ def load_dotenv(path=ENV_FILE):
 
 
 def load_nodes(path=NODES_FILE):
-    """Carga la lista de nodos desde nodes.json."""
+    """Load the node list from nodes.json."""
     if not os.path.exists(path):
         return []
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
     if not isinstance(data, list):
-        raise ValueError(f"{path} debe contener una lista JSON de nodos.")
+        raise ValueError(f"{path} must contain a JSON list of nodes.")
     return data
 
 
 def save_nodes(nodes, path=NODES_FILE):
-    """Guarda la lista de nodos en nodes.json con formato legible."""
+    """Save the node list to nodes.json in human-readable format."""
     with open(path, "w", encoding="utf-8") as f:
         json.dump(nodes, f, indent=2, ensure_ascii=False)
         f.write("\n")
@@ -79,10 +79,10 @@ _raw_allowed = os.environ.get("ALLOWED_MODELS", "").strip()
 
 def parse_allowed_models(raw_allowed, fallback_name="", fallback_targets=None):
     """
-    Parsea ALLOWED_MODELS con formato:
+    Parse ALLOWED_MODELS with format:
       public1=tag1|tag2, public2=tag3
-    Si está vacío, usa fallback_name + fallback_targets por compatibilidad.
-    Devuelve una lista de tuplas [(public_name, [tag1, tag2, ...]), ...].
+    If empty, falls back to fallback_name + fallback_targets for backward compatibility.
+    Returns a list of tuples [(public_name, [tag1, tag2, ...]), ...].
     """
     specs = []
     if raw_allowed:
@@ -108,7 +108,7 @@ def parse_allowed_models(raw_allowed, fallback_name="", fallback_targets=None):
 
 
 def format_allowed_models(specs):
-    """Serializa [(public_name, [tags...])] al formato de ALLOWED_MODELS en .env."""
+    """Serialize [(public_name, [tags...])] into the .env ALLOWED_MODELS format."""
     return ",".join(f"{pub}={'|'.join(tags)}" for pub, tags in specs)
 
 
@@ -128,7 +128,7 @@ _IGNORED_IFACE_PREFIXES = ("lo", "docker", "br-", "veth", "virbr", "cni", "flann
 
 
 def send_wol(mac_address):
-    """Envía un Magic Packet Wake-on-LAN por broadcast UDP en la subred local."""
+    """Send a Wake-on-LAN Magic Packet via UDP broadcast on the local subnet."""
     if not mac_address:
         return False
     try:
@@ -147,7 +147,7 @@ def send_wol(mac_address):
 
 
 def is_host_alive(ip):
-    """Comprueba si el host responde en el puerto 11434 (Ollama) o 22 (SSH)."""
+    """Check whether the host responds on port 11434 (Ollama) or 22 (SSH)."""
     for port in (11434, 22):
         try:
             with socket.create_connection((ip, port), timeout=1.5):
@@ -158,11 +158,11 @@ def is_host_alive(ip):
 
 
 def _mdns_resolve_udp(hostname, timeout=1.5):
-    """Resuelve un nombre .local por mDNS multicast (224.0.0.251:5353) en Python puro."""
+    """Resolve a .local hostname via mDNS multicast (224.0.0.251:5353) in pure Python."""
     try:
         labels = [p.encode("ascii") for p in hostname.rstrip(".").split(".") if p]
         qname = b"".join(bytes([len(p)]) + p for p in labels) + b"\x00"
-        # Header DNS estándar (ID=0, Flags=0, QDCOUNT=1) + QTYPE=A(1), QCLASS=IN(1)
+        # Standard DNS header (ID=0, Flags=0, QDCOUNT=1) + QTYPE=A(1), QCLASS=IN(1)
         query = struct.pack("!HHHHHH", 0, 0, 1, 0, 0, 0) + qname + struct.pack("!HH", 1, 1)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
             sock.settimeout(timeout)
@@ -171,13 +171,13 @@ def _mdns_resolve_udp(hostname, timeout=1.5):
             while time.monotonic() < deadline:
                 sock.settimeout(max(0.1, deadline - time.monotonic()))
                 data, addr = sock.recvfrom(2048)
-                # Buscar el primer registro A (type=1, rdlength=4) en las respuestas
+                # Find the first A record (type=1, rdlength=4) in responses
                 if len(data) < 12:
                     continue
                 ancount = struct.unpack("!H", data[6:8])[0]
                 if ancount == 0:
                     continue
-                # Devolver IP remitente si responde el propio host, o extraer RDATA del registro A
+                # Extract RDATA from the first A record
                 idx = 12
                 qdcount = struct.unpack("!H", data[4:6])[0]
                 for _ in range(qdcount):
@@ -212,7 +212,7 @@ def _mdns_resolve_udp(hostname, timeout=1.5):
 
 
 def resolve_ip(node):
-    """Resuelve la IP activa de un nodo por IP fija, mDNS (Avahi o UDP puro) o tabla ARP por MAC."""
+    """Resolve the active IP of a node via static IP, mDNS (Avahi or pure UDP), or ARP table by MAC."""
     static_ip = node.get("ip")
     if static_ip and is_host_alive(static_ip):
         return static_ip
@@ -250,7 +250,7 @@ def resolve_ip(node):
 
 
 def get_ollama_models(ip):
-    """Devuelve la lista de modelos instalados en el nodo Ollama."""
+    """Return the list of installed models on an Ollama node."""
     try:
         with urllib.request.urlopen(f"http://{ip}:11434/api/tags", timeout=2) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -260,7 +260,7 @@ def get_ollama_models(ip):
 
 
 def get_ollama_ps_info(ip):
-    """Devuelve detalles (nombre, contexto, tamaño y VRAM) de los modelos cargados en Ollama."""
+    """Return details (name, context, size, and VRAM) of models currently loaded in Ollama."""
     try:
         with urllib.request.urlopen(f"http://{ip}:11434/api/ps", timeout=2) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -281,12 +281,12 @@ def get_ollama_ps_info(ip):
 
 
 def get_ollama_ps(ip):
-    """Devuelve los modelos actualmente cargados en RAM/VRAM en el nodo Ollama."""
+    """Return the models currently loaded in RAM/VRAM on the Ollama node."""
     return [m["name"] for m in get_ollama_ps_info(ip)]
 
 
 def detect_local_subnets():
-    """Detecta subredes IPv4 locales físicas (excluyendo bridges Docker/virtuales) y las IPs propias."""
+    """Detect physical local IPv4 subnets (excluding Docker/virtual bridges) and local host IPs."""
     subnets = []
     local_ips = {"127.0.0.1"}
     try:
@@ -306,7 +306,7 @@ def detect_local_subnets():
             if iface.startswith(_IGNORED_IFACE_PREFIXES):
                 continue
             net = ipaddress.ip_network(cidr, strict=False)
-            # Evitar escanear subredes gigantes (p. ej. /16) salvo configuración explícita
+            # Avoid scanning huge subnets (e.g. /16) unless explicitly configured
             if net.prefixlen >= 22:
                 subnets.append(str(net))
     except Exception:
@@ -315,7 +315,7 @@ def detect_local_subnets():
 
 
 def _lookup_mac(ip):
-    """Obtiene la dirección MAC de una IP desde la tabla ARP del kernel."""
+    """Look up the MAC address of an IP from the kernel ARP table."""
     try:
         out = subprocess.check_output(["ip", "neigh", "show", ip], timeout=2).decode("utf-8", errors="ignore")
         parts = out.split()
@@ -329,7 +329,7 @@ def _lookup_mac(ip):
 
 
 def _lookup_mdns(ip):
-    """Resuelve el hostname .local (vía Avahi) o DNS inverso para una IP."""
+    """Resolve the .local hostname (via Avahi) or reverse DNS for an IP."""
     try:
         out = subprocess.check_output(["avahi-resolve", "-4", "-a", ip], timeout=2).decode("utf-8", errors="ignore")
         parts = out.strip().split()
@@ -347,7 +347,7 @@ def _lookup_mdns(ip):
 
 
 def _probe_ollama_ip(ip, timeout=0.35):
-    """Comprueba si una IP tiene el puerto 11434 abierto y responde como servidor Ollama."""
+    """Check whether an IP has port 11434 open and responds as an Ollama server."""
     try:
         with socket.create_connection((ip, 11434), timeout=timeout):
             pass
@@ -374,7 +374,7 @@ def _probe_ollama_ip(ip, timeout=0.35):
 
 
 def discover_ollama_nodes(subnets=None, include_local=False, timeout=0.35):
-    """Escanea las subredes indicadas (o autodetectadas) buscando nodos Ollama en el puerto 11434."""
+    """Scan specified (or auto-detected) subnets for Ollama nodes on port 11434."""
     auto_subnets, local_ips = detect_local_subnets()
     target_subnets = subnets if subnets else (DISCOVER_SUBNETS if DISCOVER_SUBNETS else auto_subnets)
 
@@ -407,7 +407,7 @@ def discover_ollama_nodes(subnets=None, include_local=False, timeout=0.35):
 
 
 def merge_discovered_nodes(discovered, path=NODES_FILE):
-    """Añade a nodes.json los nodos nuevos descubiertos y enriquece mac/mdns en los existentes."""
+    """Add newly discovered nodes to nodes.json and enrich mac/mdns on existing entries."""
     nodes = load_nodes(path)
     added = []
     updated = []
@@ -455,7 +455,7 @@ def merge_discovered_nodes(discovered, path=NODES_FILE):
 
 
 def resolve_node_ollama_model(node_models, candidate_tags=None):
-    """Devuelve el nombre exacto del primer tag candidato instalado en el nodo, o None."""
+    """Return the exact name of the first matching candidate tag installed on the node, or None."""
     tags = candidate_tags if candidate_tags is not None else OLLAMA_TARGET_MODELS
     for candidate in tags:
         if candidate in node_models:
@@ -464,7 +464,7 @@ def resolve_node_ollama_model(node_models, candidate_tags=None):
 
 
 def litellm_api(method, path, body=None, timeout=10):
-    """Realiza una llamada HTTP JSON autenticada a la API de administración de LiteLLM."""
+    """Perform an authenticated JSON HTTP call to the LiteLLM admin API."""
     headers = {"Content-Type": "application/json"}
     if LITELLM_MASTER_KEY:
         headers["Authorization"] = f"Bearer {LITELLM_MASTER_KEY}"
@@ -476,12 +476,12 @@ def litellm_api(method, path, body=None, timeout=10):
 
 
 def get_litellm_models():
-    """Devuelve la lista de deployments registrados actualmente en LiteLLM."""
+    """Return the list of deployments currently registered in LiteLLM."""
     return litellm_api("GET", "/model/info").get("data", [])
 
 
 def build_desired_deployments(active_nodes):
-    """Construye el diccionario {deployment_id: payload} deseado a partir de los nodos activos."""
+    """Build the desired {deployment_id: payload} dictionary from active nodes."""
     desired = {}
 
     if MODEL_SPECS:
@@ -531,7 +531,7 @@ def build_desired_deployments(active_nodes):
 
 
 def probe_node(node, wake_offline=True):
-    """Comprueba un nodo (IP + modelos Ollama) y opcionalmente envía WoL si está apagado."""
+    """Probe a node (IP + Ollama models) and optionally send WoL if offline."""
     ip = resolve_ip(node)
     if not ip:
         wol_sent = send_wol(node.get("mac")) if wake_offline and node.get("mac") else False
@@ -541,22 +541,22 @@ def probe_node(node, wake_offline=True):
 
 
 def sync_nodes(wake_offline=True, quiet=False):
-    """Descubre nodos activos en paralelo y sincroniza LiteLLM en caliente."""
+    """Discover active nodes in parallel and hot-sync LiteLLM."""
     if AUTO_DISCOVER:
         discovered, scanned = discover_ollama_nodes()
         if discovered:
             added, updated = merge_discovered_nodes(discovered)
             if not quiet and (added or updated):
-                print(f"[*] Auto-discovery ({', '.join(scanned)}): añadidos={added or '-'}, actualizados={updated or '-'}")
+                print(f"[*] Auto-discovery ({', '.join(scanned)}): added={added or '-'}, updated={updated or '-'}")
 
     nodes = load_nodes(NODES_FILE)
     if not nodes:
         if not quiet:
-            print(f"[!] No hay nodos configurados en {NODES_FILE}. Copia nodes.example.json a nodes.json.")
+            print(f"[!] No nodes configured in {NODES_FILE}. Copy nodes.example.json to nodes.json.")
         return False
 
     if not quiet:
-        print(f"[*] Comprobando estado de Ollama en {len(nodes)} nodos...")
+        print(f"[*] Checking Ollama status on {len(nodes)} nodes...")
 
     active_nodes = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as ex:
@@ -566,33 +566,33 @@ def sync_nodes(wake_offline=True, quiet=False):
         node = res["node"]
         ip = res["ip"]
         models = res["models"]
-        label = node.get("mdns") or node.get("ip") or node.get("mac") or "sin-direccion"
+        label = node.get("mdns") or node.get("ip") or node.get("mac") or "no-address"
 
         if not ip:
             if not quiet:
                 if res["wol_sent"]:
-                    print(f"  -> {node['name']} ({label}): APAGADO -> Magic Packet WoL enviado a {node.get('mac')}")
+                    print(f"  -> {node['name']} ({label}): OFFLINE -> WoL Magic Packet sent to {node.get('mac')}")
                 else:
-                    print(f"  -> {node['name']} ({label}): APAGADO")
+                    print(f"  -> {node['name']} ({label}): OFFLINE")
             continue
 
         if models is not None and len(models) > 0:
             if not quiet:
-                print(f"  -> {node['name']} ({label}): ACTIVO en {ip} (modelos: {', '.join(models)})")
+                print(f"  -> {node['name']} ({label}): ONLINE at {ip} (models: {', '.join(models)})")
             active_nodes.append({"name": node["name"], "ip": ip, "models": models})
         elif models is not None:
             if not quiet:
-                print(f"  -> {node['name']} ({label}): ACTIVO en {ip} (Ollama activo pero sin modelos instalados)")
+                print(f"  -> {node['name']} ({label}): ONLINE at {ip} (Ollama running, no models installed)")
         else:
             if not quiet:
-                print(f"  -> {node['name']} ({label}): IP {ip} pero Ollama no responde")
+                print(f"  -> {node['name']} ({label}): IP {ip} reachable, but Ollama is not responding")
 
     desired = build_desired_deployments(active_nodes)
 
     try:
         current_list = get_litellm_models()
     except Exception as e:
-        print(f"[!] No se pudo consultar LiteLLM en {LITELLM_URL}/model/info: {e}")
+        print(f"[!] Could not query LiteLLM at {LITELLM_URL}/model/info: {e}")
         return False
 
     current_managed = {}
@@ -625,16 +625,16 @@ def sync_nodes(wake_offline=True, quiet=False):
 
     if not to_delete and not to_add:
         if not quiet:
-            print(f"[*] LiteLLM ya está sincronizado ({len(desired)} deployments activos, 0 reinicios).")
+            print(f"[*] LiteLLM is already in sync ({len(desired)} active deployments, 0 restarts).")
         return True
 
     for dep_id in to_delete:
         try:
             litellm_api("POST", "/model/delete", {"id": dep_id})
             if not quiet:
-                print(f"  [-] Eliminado deployment: {dep_id}")
+                print(f"  [-] Removed deployment: {dep_id}")
         except Exception as e:
-            print(f"  [!] Error eliminando {dep_id}: {e}")
+            print(f"  [!] Error removing {dep_id}: {e}")
 
     for payload in to_add:
         dep_id = payload["model_info"]["id"]
@@ -643,12 +643,12 @@ def sync_nodes(wake_offline=True, quiet=False):
             if not quiet:
                 api_base = payload["litellm_params"]["api_base"]
                 model_ref = payload["litellm_params"]["model"]
-                print(f"  [+] Añadido deployment: {dep_id} -> {model_ref} @ {api_base}")
+                print(f"  [+] Added deployment: {dep_id} -> {model_ref} @ {api_base}")
         except Exception as e:
-            print(f"  [!] Error añadiendo {dep_id}: {e}")
+            print(f"  [!] Error adding {dep_id}: {e}")
 
     if not quiet:
-        print(f"[+] Sincronización en caliente completada ({len(desired)} deployments activos, sin reiniciar LiteLLM).")
+        print(f"[+] Hot sync completed ({len(desired)} active deployments, zero LiteLLM restarts).")
     return True
 
 
@@ -671,8 +671,8 @@ def main():
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
 
-    print(f"[*] Servicio node-sync iniciado (intervalo={SYNC_INTERVAL}s, WoL={wake}, auto_discover={AUTO_DISCOVER}).", flush=True)
-    # Esperar unos segundos al arranque inicial de LiteLLM si acaban de subir juntos
+    print(f"[*] node-sync service started (interval={SYNC_INTERVAL}s, WoL={wake}, auto_discover={AUTO_DISCOVER}).", flush=True)
+    # Wait a few seconds for LiteLLM's initial startup if launched together
     for _ in range(15):
         if stop:
             return
@@ -686,13 +686,13 @@ def main():
         try:
             sync_nodes(wake_offline=wake, quiet=False)
         except Exception as e:
-            print(f"[!] Error en ciclo de sincronización: {e}", flush=True)
+            print(f"[!] Sync cycle error: {e}", flush=True)
         sys.stdout.flush()
         for _ in range(SYNC_INTERVAL):
             if stop:
                 break
             time.sleep(1)
-    print("[*] Servicio node-sync detenido.", flush=True)
+    print("[*] node-sync service stopped.", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,16 +1,16 @@
 [
   {
-    "name": "aula1-pc1",
-    "mdns": "aula1-pc1.local",
+    "name": "lab1-pc1",
+    "mdns": "lab1-pc1.local",
     "mac": "00:11:22:33:44:55"
   },
   {
-    "name": "aula1-pc2",
-    "mdns": "aula1-pc2.local",
+    "name": "lab1-pc2",
+    "mdns": "lab1-pc2.local",
     "mac": "00:11:22:33:44:66"
   },
   {
-    "name": "servidor-gpu",
+    "name": "gpu-server",
     "ip": "192.168.1.50"
   }
 ]

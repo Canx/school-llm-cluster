@@ -12,6 +12,7 @@ Muchos centros ya tienen decenas de ordenadores con 16, 32 o 64 GB de RAM (o alg
 - **Coste cero en tokens**: aprovechas el hardware que ya tiene el centro en lugar de pagar licencias por usuario.
 - **Una sola URL para todas las herramientas**: al hablar el estándar de OpenAI, puedes conectar directamente:
   - Portales o chats propios del centro (p. ej. Open WebUI, LibreChat o plataformas internas).
+  - Asistentes docentes para Moodle/Aules compatibles con la API de OpenAI, como [**EvaPocket**](https://www.evagrade.com/) (Windows, Linux y Android).
   - Extensiones de programación en ciclos de FP (Continue, Cline, Aider en VS Code).
   - Plugins de Moodle, Nextcloud, flujos de automatización o asistentes para departamentos.
 - **Control desde panel web (`/ui`)**: crea API keys independientes por departamento, aula o aplicación, limita peticiones por minuto y consulta estadísticas de uso.
@@ -19,7 +20,7 @@ Muchos centros ya tienen decenas de ordenadores con 16, 32 o 64 GB de RAM (o alg
 - **Combinable con modelos en la nube**: si en algún momento quieres añadir un modelo externo (Gemini, OpenAI, Anthropic…) junto a los locales, puedes darlo de alta desde `/ui` sin tocar la configuración de los clientes ni del clúster.
 
 ```text
-  Chats del centro / Open WebUI / Moodle / VS Code
+  Chats del centro / Open WebUI / EvaPocket (Moodle) / VS Code
                         │
                         ▼  (1 única URL: http://<servidor>:4000/v1)
         ┌───────────────────────────────┐
@@ -109,6 +110,12 @@ Conecta cualquier cliente compatible con OpenAI usando:
 | `/ui` | Panel web de administración (claves, usuarios, cuotas, modelos externos) |
 | `/model/info` | Nodos y modelos activos en este momento |
 | `/metrics/` | Métricas Prometheus (`litellm_in_flight_requests`, `litellm_deployment_state`) con cabecera `Authorization: Bearer <KEY>` |
+
+### Ejemplos de clientes listos para conectar
+
+- **Chat web del centro (Open WebUI / LibreChat)**: configura `OPENAI_API_BASE_URL=http://<ip-del-servidor>:4000/v1` y una API Key generada en `/ui`.
+- **Programación en FP (VS Code + Continue / Cline / Aider)**: añade un proveedor `OpenAI-compatible` apuntando a `http://<ip-del-servidor>:4000/v1`.
+- **Seguimiento y corrección en Moodle ([EvaPocket](https://www.evagrade.com/))** *(proyecto hermano para Windows, Linux y Android)*: permite al profesorado consultar entregas, generar rúbricas y corregir tareas de Moodle/Aules directamente contra el clúster local del centro con privacidad 100% RGPD. Solo hay que configurar un proveedor **OpenAI-compatible** en *Ajustes → IA* con la Base URL `http://<ip-del-servidor>:4000/v1`, la API Key del panel `/ui` y el nombre del modelo.
 
 ---
 

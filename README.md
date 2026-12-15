@@ -70,19 +70,13 @@ The installer automatically generates strong secrets in `.env`, creates the base
 
 ### Step 2. Discover and onboard school PCs
 
-**If you already have PCs running Ollama on the network:**
-```bash
-./llmctl nodes discover --add
-```
-Automatically detects each node's IP, `.local` hostname, and MAC address (for Wake-on-LAN), saves them to `nodes.json`, and activates them in LiteLLM immediately.
-
-**If you want to find which school PCs are suitable for Ollama:**
+**Find which school PCs are suitable for Ollama:**
 ```bash
 ./llmctl nodes scan-candidates
 ```
 Scans the subnet over SSH, benchmarks RAM, **memory bandwidth**, CPU (`AVX2`/`AVX512`), and GPU (NVIDIA / AMD / Intel), and classifies what model tier each machine can run (`HIGH`, `MEDIUM`, `CPU MEDIUM 7B-8B`, `CPU LIGHT 3B-4B`, or `LOW RAM`).
 
-To install and configure Ollama remotely on the chosen PCs:
+To install and configure Ollama remotely on the chosen PCs (adds them to `nodes.json` and activates them in LiteLLM immediately):
 ```bash
 # Example on a high-memory / GPU workstation (64 GB / GPU)
 ./llmctl nodes provision 192.168.1.40 --model qwen4:latest
@@ -90,6 +84,12 @@ To install and configure Ollama remotely on the chosen PCs:
 # Example on 16-32 GB classroom PCs (Intel / CPU)
 ./llmctl nodes provision 192.168.1.51 192.168.1.52 --model qwen3:8b
 ```
+
+**If you already have PCs running Ollama on the network:**
+```bash
+./llmctl nodes discover --add
+```
+Automatically detects each node's IP, `.local` hostname, and MAC address (for Wake-on-LAN), saves them to `nodes.json`, and activates them in LiteLLM immediately.
 
 ### Step 3. Verify everything is running
 ```bash

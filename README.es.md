@@ -70,19 +70,13 @@ El instalador genera automáticamente contraseñas seguras en `.env`, crea los f
 
 ### Paso 2. Encontrar e incorporar equipos del centro
 
-**Si ya tienes PCs con Ollama instalado en red:**
-```bash
-./llmctl nodes discover --add
-```
-Detecta automáticamente su IP, su nombre `.local` y su MAC (para Wake-on-LAN), los guarda en `nodes.json` y los activa en LiteLLM al instante.
-
-**Si quieres buscar qué PCs del centro sirven para instalar Ollama:**
+**Busca qué PCs del centro sirven para instalar Ollama:**
 ```bash
 ./llmctl nodes scan-candidates
 ```
 Escanea la subred por SSH, mide RAM, **ancho de banda de memoria**, CPU (`AVX2`/`AVX512`) y GPU (NVIDIA / AMD / Intel), y te indica qué gama de modelos soporta cada equipo (`HIGH`, `MEDIUM`, `CPU MEDIUM 7B-8B`, `CPU LIGHT 3B-4B` o `LOW RAM`).
 
-Para instalar y configurar Ollama automáticamente en los equipos que elijas:
+Para instalar y configurar Ollama automáticamente en los equipos que elijas (los añade a `nodes.json` y los activa en LiteLLM al instante):
 ```bash
 # Ejemplo en un equipo potente (64 GB / GPU)
 ./llmctl nodes provision 192.168.1.40 --model qwen4:latest
@@ -90,6 +84,12 @@ Para instalar y configurar Ollama automáticamente en los equipos que elijas:
 # Ejemplo en equipos de 16-32 GB (Intel / CPU)
 ./llmctl nodes provision 192.168.1.51 192.168.1.52 --model qwen3:8b
 ```
+
+**Si ya tienes PCs con Ollama instalado en red:**
+```bash
+./llmctl nodes discover --add
+```
+Detecta automáticamente su IP, su nombre `.local` y su MAC (para Wake-on-LAN), los guarda en `nodes.json` y los activa en LiteLLM al instante.
 
 ### Paso 3. Comprobar que todo funciona
 ```bash

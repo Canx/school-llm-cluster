@@ -286,5 +286,37 @@ class TestModelUpdateAndDistribute(unittest.TestCase):
         mock_reg.assert_called_once()
 
 
+class TestOllamaVersionCheck(unittest.TestCase):
+    def test_parse_and_compare_versions(self):
+        self.assertEqual(cluster.parse_version_tuple("v0.18.2"), (0, 18, 2))
+        self.assertEqual(cluster.parse_version_tuple("ollama version is 0.17.1-rc1"), (0, 17, 1))
+        self.assertTrue(cluster.is_ollama_outdated("0.17.1", "0.18.2"))
+        self.assertFalse(cluster.is_ollama_outdated("0.18.2", "0.18.2"))
+        self.assertFalse(cluster.is_ollama_outdated("0.19.0", "0.18.2"))
+
+    def test_ensure_ollama_up_to_date_triggers_upgrade_when_outdated(self):
+        with (
+            mock.patch.object(cluster, "get_latest_ollama_version", return_value="0.18.2"),
+            mock.patch.object(cluster, "get_node_ollama_version", side_effect=["0.17.0", "0.18.2"]),
+            mock.patch.object(cluster.subprocess, "run") as mock_run,
+            mock.patch.object(cluster.time, "sleep"),
+        ):
+            ok = cluster.ensure_ollama_up_to_date("10.0.0.5", "mat5")
+
+        self.assertTrue(ok)
+        mock_run.assert_called_once()
+
+    def test_ensure_ollama_up_to_date_skips_when_already_latest(self):
+        with (
+            mock.patch.object(cluster, "get_latest_ollama_version", return_value="0.18.2"),
+            mock.patch.object(cluster, "get_node_ollama_version", return_value="0.18.2"),
+            mock.patch.object(cluster.subprocess, "run") as mock_run,
+        ):
+            ok = cluster.ensure_ollama_up_to_date("10.0.0.5", "mat5")
+
+        self.assertTrue(ok)
+        mock_run.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

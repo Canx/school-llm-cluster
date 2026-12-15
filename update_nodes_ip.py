@@ -13,6 +13,7 @@ import concurrent.futures
 import ipaddress
 import json
 import os
+import re
 import signal
 import socket
 import struct
@@ -274,6 +275,108 @@ def resolve_ip(node):
             pass
 
     return None
+
+
+_LATEST_OLLAMA_VERSION_CACHE = {"checked": False, "version": None}
+
+
+def parse_version_tuple(version_str):
+    """Extract a numeric version tuple (e.g. 'v0.18.2-rc1' -> (0, 18, 2))."""
+    if not version_str:
+        return None
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(version_str))
+    if not m:
+        return None
+    return tuple(int(x) for x in m.groups(default="0"))
+
+
+def get_latest_ollama_version(timeout=5, use_cache=True):
+    """Query GitHub releases API for the latest stable Ollama version string."""
+    if use_cache and _LATEST_OLLAMA_VERSION_CACHE["checked"]:
+        return _LATEST_OLLAMA_VERSION_CACHE["version"]
+
+    ver = None
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/ollama/ollama/releases/latest",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "school-llm-cluster"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            tag = (data.get("tag_name") or "").strip()
+            if tag:
+                ver = tag.lstrip("vV")
+    except Exception:
+        ver = None
+
+    if use_cache:
+        _LATEST_OLLAMA_VERSION_CACHE["checked"] = True
+        _LATEST_OLLAMA_VERSION_CACHE["version"] = ver
+    return ver
+
+
+def get_node_ollama_version(ip, timeout=2):
+    """Return the Ollama version reported by http://<ip>:11434/api/version, or None."""
+    try:
+        with urllib.request.urlopen(f"http://{ip}:11434/api/version", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            ver = (data.get("version") or "").strip()
+            return ver.lstrip("vV") if ver else None
+    except Exception:
+        return None
+
+
+def is_ollama_outdated(current_ver, latest_ver):
+    """Return True if current_ver is strictly older than latest_ver."""
+    cur_t = parse_version_tuple(current_ver)
+    lat_t = parse_version_tuple(latest_ver)
+    if not cur_t or not lat_t:
+        return False
+    return cur_t < lat_t
+
+
+def ensure_ollama_up_to_date(ip, node_name=None):
+    """Check if Ollama on ip is outdated vs latest GitHub release and try to auto-upgrade."""
+    label = node_name or ip
+    latest = get_latest_ollama_version()
+    if not latest:
+        return True
+    current = get_node_ollama_version(ip)
+    if not current or not is_ollama_outdated(current, latest):
+        return True
+
+    print(f"[*] {label} ({ip}): Ollama {current} is outdated (latest: {latest}). Attempting auto-upgrade...")
+    if ip in ("127.0.0.1", "localhost"):
+        cmd = "curl -fsSL https://ollama.com/install.sh | sudo -n sh"
+        subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+    else:
+        ssh_cmd = [
+            "ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+            f"{SSH_USER}@{ip}",
+            "curl -fsSL https://ollama.com/install.sh | sudo -n sh",
+        ]
+        try:
+            subprocess.run(ssh_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+        except Exception:
+            pass
+
+    time.sleep(2)
+    after = get_node_ollama_version(ip)
+    if after and not is_ollama_outdated(after, latest):
+        print(f"[+] {label}: Ollama upgraded to {after}.")
+        return True
+
+    if ip in ("127.0.0.1", "localhost"):
+        print(
+            f"[!] {label}: could not auto-upgrade Ollama (still {after or current} < {latest}). "
+            "Run: ./llmctl server update-ollama"
+        )
+    else:
+        print(
+            f"[!] {label}: could not auto-upgrade Ollama without sudo password (still {after or current} < {latest}). "
+            f"Run: ./llmctl nodes provision {label} --upgrade-ollama --no-pull"
+        )
+    return False
 
 
 def get_ollama_models(ip):

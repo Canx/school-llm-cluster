@@ -133,7 +133,7 @@ All cluster operations are handled through a single CLI:
 ./llmctl nodes list                                   # list nodes registered in nodes.json
 ./llmctl nodes discover --add                         # detect Ollama nodes on LAN and add them
 ./llmctl nodes scan-candidates [--subnet 10.0.0.0/24] # benchmark candidate PCs over SSH
-./llmctl nodes provision <ip|node|all...> [--model <model>] [--no-pull] [--context <N>]  # install/configure Ollama + GPU + max safe context
+./llmctl nodes provision <ip|node|all...> [--model <model>] [--no-pull] [--upgrade-ollama] [--context <N>]  # install/upgrade/configure Ollama + GPU + max safe context
 ./llmctl nodes add lab1-pc1 --mdns lab1-pc1.local --mac aa:bb:cc:dd:ee:ff
 ./llmctl nodes rm lab1-pc1
 

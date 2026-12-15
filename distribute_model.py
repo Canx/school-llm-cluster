@@ -11,7 +11,16 @@ import urllib.request
 import urllib.error
 
 # Reuse node definitions and dynamic resolution from update_nodes_ip
-from update_nodes_ip import load_nodes, SSH_USER, resolve_ip, send_wol, BASE_DIR, CONFIG_FILE, COMPOSE_FILE
+from update_nodes_ip import (
+    load_nodes,
+    SSH_USER,
+    resolve_ip,
+    send_wol,
+    ensure_ollama_up_to_date,
+    BASE_DIR,
+    CONFIG_FILE,
+    COMPOSE_FILE,
+)
 
 LOCAL_OLLAMA_URL = "http://127.0.0.1:11434"
 MODELS_DIR = "/usr/share/ollama/.ollama/models"
@@ -53,6 +62,7 @@ def is_model_installed(host_ip, model_name):
 
 def pull_model_from_api(host_ip, host_label, model_name, is_fallback=False):
     """Pull the model via Ollama's API on a given IP with progress output."""
+    ensure_ollama_up_to_date(host_ip, host_label)
     if is_fallback:
         print(f"      [*] Pulling '{model_name}' via Ollama API on {host_label} ({host_ip})...")
     else:
@@ -159,6 +169,7 @@ def sync_from_server_to_node(node, files_to_sync, force_update=False):
     """Sync model files from the local server to a remote node over LAN."""
     name = node["name"]
     ip = node["ip"]
+    ensure_ollama_up_to_date(ip, name)
     print(f"\n  [*] Syncing model to {name} ({ip}) at LAN speed...")
 
     with tempfile.NamedTemporaryFile("w", delete=False) as tmp_f:
@@ -201,6 +212,7 @@ def sync_between_nodes(source_node, target_node, force_update=False):
     s_ip = source_node["ip"]
     t_ip = target_node["ip"]
     t_name = target_node["name"]
+    ensure_ollama_up_to_date(t_ip, t_name)
     print(f"  [*] Replicating over LAN from {source_node['name']} to {t_name} ({t_ip})...")
     size_flag = "" if force_update else "--size-only "
     rsync_cmd = (

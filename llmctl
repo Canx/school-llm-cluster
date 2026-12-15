@@ -499,7 +499,16 @@ def _detect_amd_vulkan_device(client, password):
     return candidates[0] if candidates else (None, None, None)
 
 
-def _provision_single_host(paramiko, ip, username, password, model_to_pull, force=False, context_override=None):
+def _provision_single_host(
+    paramiko,
+    ip,
+    username,
+    password,
+    model_to_pull,
+    force=False,
+    context_override=None,
+    upgrade_ollama=False,
+):
     print(f"\n[*] Provisioning {ip} (SSH user: {username})...")
     try:
         client = _ssh_connect(paramiko, ip, username, password, timeout=6)
@@ -606,13 +615,31 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull, forc
                 else:
                     print(f"  [+] Model check OK: '{model_to_pull}' (~{pull_est_gb} GB) fits comfortably.")
 
-        # 3. Install Ollama if not present
+        # 3. Install Ollama if not present, or upgrade if requested / outdated when adding a model
         _, stdout, _ = client.exec_command("command -v ollama", timeout=5)
-        if not stdout.read().decode("utf-8", errors="ignore").strip():
+        has_ollama = bool(stdout.read().decode("utf-8", errors="ignore").strip())
+        if not has_ollama:
             print("  [*] Installing Ollama...")
             _ssh_run_sudo(client, password, "curl -fsSL https://ollama.com/install.sh | sh", timeout=300)
         else:
-            print("  [+] Ollama is already installed.")
+            should_upgrade = upgrade_ollama
+            if not should_upgrade and model_to_pull:
+                latest_ver = cluster.get_latest_ollama_version()
+                cur_ver = cluster.get_node_ollama_version(ip)
+                if not cur_ver:
+                    ver_out, _ = _ssh_run(client, "ollama --version 2>&1 || true", timeout=10)
+                    cur_ver = ver_out.splitlines()[-1].strip() if ver_out else None
+                if latest_ver and cur_ver and cluster.is_ollama_outdated(cur_ver, latest_ver):
+                    print(f"  [*] Ollama ({cur_ver}) is outdated (latest: {latest_ver}); upgrading automatically...")
+                    should_upgrade = True
+            if should_upgrade:
+                print("  [*] Upgrading Ollama to the latest version...")
+                _ssh_run_sudo(client, password, "curl -fsSL https://ollama.com/install.sh | sh", timeout=300)
+                ver_out, _ = _ssh_run(client, "ollama --version 2>&1 || true", timeout=10)
+                if ver_out:
+                    print(f"  [+] Ollama version: {ver_out.splitlines()[-1].strip()}")
+            else:
+                print("  [+] Ollama is already installed and up to date.")
 
         # 4. Configure GPU support and device permissions (render/video)
         extra_env = ""
@@ -874,6 +901,7 @@ def cmd_nodes_provision(args):
             model_to_pull,
             force=args.force,
             context_override=args.context,
+            upgrade_ollama=getattr(args, "upgrade_ollama", False),
         )
 
     cluster.sync_nodes(wake_offline=False, quiet=False)
@@ -979,6 +1007,7 @@ def _model_matches_installed(installed_models, model_name):
 
 
 def _pull_model_on_node(node_name, ip, model_name):
+    cluster.ensure_ollama_up_to_date(ip, node_name)
     payload = json.dumps({"name": model_name, "stream": False}).encode("utf-8")
     print(f"[*] Pulling '{model_name}' on {node_name} ({ip})...")
     req = urllib.request.Request(
@@ -1179,15 +1208,23 @@ def _configure_lan_rsync_on_host(client, username, password):
 
 def cmd_server_update_ollama(args):
     """Install or update Ollama on the central server as a local-only model cache."""
-    print("[*] Installing/updating Ollama on the central server (local cache mode)...")
-    res = subprocess.run(
-        "curl -fsSL https://ollama.com/install.sh | sh",
-        shell=True,
-        check=False,
-    )
-    if res.returncode != 0:
-        print("[!] Failed to install/update Ollama on the central server.")
-        sys.exit(res.returncode)
+    if not getattr(args, "skip_install", False):
+        print("[*] Installing/updating Ollama on the central server (local cache mode)...")
+        res = subprocess.run(
+            "curl -fsSL https://ollama.com/install.sh | sh",
+            shell=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            check_bin = subprocess.run(["ollama", "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if check_bin.returncode == 0:
+                print(
+                    "[!] Ollama installer exited with an error (usually optional GPU/CUDA driver setup), "
+                    "but the 'ollama' binary is ready. Continuing cache setup..."
+                )
+            else:
+                print("[!] Failed to install/update Ollama on the central server.")
+                sys.exit(res.returncode)
 
     dropin_content = "[Service]\nEnvironment=\"OLLAMA_HOST=127.0.0.1:11434\"\n"
     setup_cmd = (
@@ -1279,6 +1316,7 @@ def build_parser():
     sp_np.add_argument("--user", help="SSH username (default: SSH_USER from .env)")
     sp_np.add_argument("--model", help="Ollama model to pull after install (default: from .env)")
     sp_np.add_argument("--no-pull", action="store_true", help="Configure/update Ollama without pulling a model yet")
+    sp_np.add_argument("--upgrade-ollama", action="store_true", help="Upgrade Ollama to the latest version even if already installed")
     sp_np.add_argument("--context", type=int, help="Force a specific OLLAMA_CONTEXT_LENGTH (default: max safe)")
     sp_np.add_argument("--force", action="store_true", help="Force model pull ignoring RAM/disk warnings")
     sp_np.set_defaults(func=cmd_nodes_provision)
@@ -1362,6 +1400,11 @@ def build_parser():
     sp_suo.add_argument(
         "--model",
         help="Optional Ollama model to pull/update in the central cache immediately",
+    )
+    sp_suo.add_argument(
+        "--skip-install",
+        action="store_true",
+        help="Skip running ollama.com/install.sh and only configure cache-only service / pull model",
     )
     sp_suo.set_defaults(func=cmd_server_update_ollama)
 

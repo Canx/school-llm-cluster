@@ -346,14 +346,21 @@ def ensure_ollama_up_to_date(ip, node_name=None):
         return True
 
     print(f"[*] {label} ({ip}): Ollama {current} is outdated (latest: {latest}). Attempting auto-upgrade...")
+    upgrade_remote_cmd = (
+        "if [ -x /usr/local/sbin/ollama-upgrade-safe ]; then "
+        "sudo -n /usr/local/sbin/ollama-upgrade-safe; "
+        "else curl -fsSL https://ollama.com/install.sh | sudo -n sh; fi"
+    )
     if ip in ("127.0.0.1", "localhost"):
-        cmd = "curl -fsSL https://ollama.com/install.sh | sudo -n sh"
-        subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+        try:
+            subprocess.run(upgrade_remote_cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+        except Exception:
+            pass
     else:
         ssh_cmd = [
             "ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
             f"{SSH_USER}@{ip}",
-            "curl -fsSL https://ollama.com/install.sh | sudo -n sh",
+            upgrade_remote_cmd,
         ]
         try:
             subprocess.run(ssh_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)

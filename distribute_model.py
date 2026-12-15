@@ -177,7 +177,7 @@ def sync_from_server_to_node(node, files_to_sync, force_update=False):
         tmp_list_path = tmp_f.name
 
     try:
-        rsync_flags = ["-avP"] if force_update else ["-avP", "--size-only"]
+        rsync_flags = ["-a", "--info=progress2"] if force_update else ["-a", "--info=progress2", "--size-only"]
         rsync_cmd = [
             "rsync", *rsync_flags,
             "-e", "ssh -o StrictHostKeyChecking=no -o BatchMode=yes",
@@ -186,9 +186,9 @@ def sync_from_server_to_node(node, files_to_sync, force_update=False):
             f"{MODELS_DIR}/",
             f"{REMOTE_USER}@{ip}:{MODELS_DIR}/",
         ]
-        res = subprocess.run(rsync_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        res = subprocess.run(rsync_cmd, stderr=subprocess.PIPE, text=True)
         if res.returncode != 0:
-            print(f"      [!] rsync error on {name}: {res.stderr.strip()}")
+            print(f"\n      [!] rsync error on {name}: {res.stderr.strip()}")
             return False
 
         chown_cmd = [

@@ -1192,18 +1192,25 @@ def _configure_lan_rsync_on_host(client, username, password):
     )
     _ssh_run_sudo(client, password, rsync_install_cmd, timeout=120)
 
+    wrapper_script = "#!/usr/bin/env bash\nset -euo pipefail\ncurl -fsSL https://ollama.com/install.sh | sh\n"
+    wrapper_cmd = (
+        f"TMPW=$(mktemp) && printf {shlex.quote(wrapper_script)} > \"$TMPW\" && "
+        f"install -o root -g root -m 0755 \"$TMPW\" /usr/local/sbin/ollama-upgrade-safe && rm -f \"$TMPW\""
+    )
+    _ssh_run_sudo(client, password, wrapper_cmd, timeout=20)
+
     sudoers_cmd = (
         f"RSYNC_BIN=$(command -v rsync || echo /usr/bin/rsync); "
         f"CHOWN_BIN=$(command -v chown || echo /bin/chown); "
         f"TMP=$(mktemp); "
-        f"printf '%s ALL=(root) NOPASSWD: %s *, %s -R ollama\\:ollama /usr/share/ollama/.ollama/models/\\n' "
+        f"printf '%s ALL=(root) NOPASSWD: %s *, %s -R ollama\\:ollama /usr/share/ollama/.ollama/models/, /usr/local/sbin/ollama-upgrade-safe\\n' "
         f"{shlex.quote(username)} \"$RSYNC_BIN\" \"$CHOWN_BIN\" > \"$TMP\" && "
         f"visudo -cf \"$TMP\" >/dev/null 2>&1 && "
         f"install -m 0440 \"$TMP\" /etc/sudoers.d/ollama-lan-sync && rm -f \"$TMP\""
     )
     _, rc = _ssh_run_sudo(client, password, sudoers_cmd, timeout=20)
     if rc == 0:
-        print("  [+] Configured passwordless sudo for LAN model rsync (/etc/sudoers.d/ollama-lan-sync).")
+        print("  [+] Configured minimal passwordless sudo for LAN rsync & safe Ollama upgrade (/etc/sudoers.d/ollama-lan-sync).")
 
 
 def cmd_server_update_ollama(args):

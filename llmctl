@@ -316,6 +316,13 @@ def _ssh_connect(paramiko, ip, username, password, timeout=5):
     return client
 
 
+def _ssh_run(client, cmd, timeout=30):
+    _, stdout, _ = client.exec_command(cmd, timeout=timeout)
+    out = stdout.read().decode("utf-8", errors="ignore").strip()
+    rc = stdout.channel.recv_exit_status()
+    return out, rc
+
+
 def _ssh_run_sudo(client, password, cmd, timeout=180):
     quoted = shlex.quote(cmd)
     if password:
@@ -1206,10 +1213,10 @@ def _configure_lan_rsync_on_host(client, username, password):
         f"printf '%s ALL=(root) NOPASSWD: %s *, %s -R ollama\\:ollama /usr/share/ollama/.ollama/models/, /usr/local/sbin/ollama-upgrade-safe\\n' "
         f"{shlex.quote(username)} \"$RSYNC_BIN\" \"$CHOWN_BIN\" > \"$TMP\" && "
         f"visudo -cf \"$TMP\" >/dev/null 2>&1 && "
-        f"install -m 0440 \"$TMP\" /etc/sudoers.d/ollama-lan-sync && rm -f \"$TMP\""
+        f"install -m 0440 \"$TMP\" /etc/sudoers.d/ollama-lan-sync && rm -f \"$TMP\" && echo OK"
     )
-    _, rc = _ssh_run_sudo(client, password, sudoers_cmd, timeout=20)
-    if rc == 0:
+    out, _ = _ssh_run_sudo(client, password, sudoers_cmd, timeout=20)
+    if "OK" in out:
         print("  [+] Configured minimal passwordless sudo for LAN rsync & safe Ollama upgrade (/etc/sudoers.d/ollama-lan-sync).")
 
 

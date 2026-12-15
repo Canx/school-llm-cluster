@@ -234,6 +234,28 @@ class TestModelUpdateAndDistribute(unittest.TestCase):
             check=False,
         )
 
+    def test_distribute_falls_back_to_ollama_pull_when_lan_rsync_fails(self):
+        nodes = [
+            {"name": "mat1", "ip": "10.0.0.1"},
+            {"name": "mat5", "ip": "10.0.0.5"},
+        ]
+        installed_map = {"127.0.0.1": False, "10.0.0.1": True, "10.0.0.5": False}
+
+        with (
+            mock.patch.object(dist, "load_nodes", return_value=nodes),
+            mock.patch.object(dist, "resolve_ip", side_effect=lambda n: n["ip"]),
+            mock.patch.object(dist, "is_model_installed", side_effect=lambda ip, m: installed_map.get(ip, False)),
+            mock.patch.object(dist, "sync_between_nodes", return_value=False) as mock_sync,
+            mock.patch.object(dist, "pull_model_from_api", return_value=True) as mock_pull,
+            mock.patch.object(dist, "register_model_in_litellm") as mock_reg,
+        ):
+            synced = dist.distribute_model("qwen4:latest", update=False, only_installed=False)
+
+        self.assertEqual([n["name"] for n in synced], ["mat1", "mat5"])
+        mock_sync.assert_called_once()
+        mock_pull.assert_called_once_with("10.0.0.5", "mat5", "qwen4:latest", is_fallback=True)
+        mock_reg.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

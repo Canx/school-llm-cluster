@@ -51,10 +51,13 @@ def is_model_installed(host_ip, model_name):
         return False
 
 
-def pull_model_from_api(host_ip, host_label, model_name):
+def pull_model_from_api(host_ip, host_label, model_name, is_fallback=False):
     """Pull the model via Ollama's API on a given IP with progress output."""
-    print(f"\n[1/3] Pulling '{model_name}' from the Internet on {host_label} ({host_ip})...")
-    print("      (Downloaded only once from the Internet; then replicated over LAN to the other nodes)")
+    if is_fallback:
+        print(f"      [*] Pulling '{model_name}' via Ollama API on {host_label} ({host_ip})...")
+    else:
+        print(f"\n[1/3] Pulling '{model_name}' from the Internet on {host_label} ({host_ip})...")
+        print("      (Downloaded only once from the Internet; then replicated over LAN to the other nodes)")
 
     url = f"http://{host_ip}:11434/api/pull"
     data = json.dumps({"name": model_name, "stream": True}).encode("utf-8")
@@ -63,30 +66,46 @@ def pull_model_from_api(host_ip, host_label, model_name):
     try:
         with urllib.request.urlopen(req, timeout=7200) as resp:
             last_pct = -1
+            last_st = None
+            in_progress_line = False
             for raw_line in resp:
                 if not raw_line:
                     continue
                 try:
                     ev = json.loads(raw_line.decode("utf-8"))
                     if "error" in ev:
+                        if in_progress_line:
+                            print("")
                         print(f"\n[!] Ollama error on {host_label}: {ev['error']}")
                         return False
                     st = ev.get("status", "")
                     total = ev.get("total", 0)
                     completed = ev.get("completed", 0)
                     if total > 0:
+                        if st != last_st:
+                            if in_progress_line:
+                                print("")
+                            last_st = st
+                            last_pct = -1
                         pct = int((completed / total) * 100)
-                        if pct != last_pct and (pct % 5 == 0 or pct == 100):
+                        if pct != last_pct:
                             mb_done = completed // (1024 * 1024)
                             mb_tot = total // (1024 * 1024)
-                            sys.stdout.write(f"\r      [*] {st}: {pct}% ({mb_done} MB / {mb_tot} MB)")
+                            sys.stdout.write(f"\r      [*] {st}: {pct}% ({mb_done} MB / {mb_tot} MB)   ")
                             sys.stdout.flush()
                             last_pct = pct
-                    elif st:
+                            in_progress_line = True
+                    elif st and st != last_st:
+                        if in_progress_line:
+                            print("")
+                            in_progress_line = False
                         print(f"      [*] {st}...")
+                        last_st = st
                 except Exception:
                     pass
-        print(f"\n[+] '{model_name}' downloaded successfully on {host_label}.")
+        if in_progress_line:
+            print("")
+        print(f"[+] '{model_name}' downloaded successfully on {host_label}.")
         return True
     except urllib.error.HTTPError as e:
         err_msg = e.read().decode("utf-8", errors="ignore")
@@ -180,15 +199,25 @@ def sync_between_nodes(source_node, target_node, force_update=False):
     """Replicate models between cluster nodes using rsync over LAN."""
     s_ip = source_node["ip"]
     t_ip = target_node["ip"]
-    print(f"  [*] Replicating over LAN from {source_node['name']} to {target_node['name']} ({t_ip})...")
+    t_name = target_node["name"]
+    print(f"  [*] Replicating over LAN from {source_node['name']} to {t_name} ({t_ip})...")
     size_flag = "" if force_update else "--size-only "
     rsync_cmd = (
-        f"ssh -o BatchMode=yes {REMOTE_USER}@{t_ip} "
-        f"\"sudo rsync -avP {size_flag}{REMOTE_USER}@{s_ip}:{MODELS_DIR}/ {MODELS_DIR}/ && "
-        f"sudo chown -R ollama:ollama {MODELS_DIR}/\""
+        f"ssh -o StrictHostKeyChecking=no -o BatchMode=yes {REMOTE_USER}@{t_ip} "
+        f"\"sudo -n rsync -avP {size_flag}{REMOTE_USER}@{s_ip}:{MODELS_DIR}/ {MODELS_DIR}/ && "
+        f"sudo -n chown -R ollama:ollama {MODELS_DIR}/\""
     )
     res = subprocess.run(rsync_cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    return res.returncode == 0
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()
+        if err:
+            first_line = err.splitlines()[-1]
+            print(f"      [!] LAN rsync failed for {t_name}: {first_line}")
+        else:
+            print(f"      [!] LAN rsync failed for {t_name} (exit code {res.returncode}).")
+        return False
+    print(f"      [+] {t_name}: LAN sync completed.")
+    return True
 
 
 def register_model_in_litellm(model_name, synced_nodes):
@@ -275,17 +304,21 @@ def distribute_model(model_name, update=False, only_installed=False):
                     print(f"[!] Could not download '{model_name}' on any node.")
                     return []
 
-    # 4. Replicate over LAN to the remaining active nodes
+    # 4. Replicate over LAN to the remaining active nodes (with automatic Ollama API fallback)
     synced_nodes = []
     if source_is_local:
         files_to_sync = find_model_files(model_name)
         if files_to_sync:
             print(f"\n[2/3] Distributing '{model_name}' from the local server to active nodes...")
             for node in active_nodes:
-                if (not update and is_model_installed(node["ip"], model_name)) or sync_from_server_to_node(
-                    node, files_to_sync, force_update=update
-                ):
+                if not update and is_model_installed(node["ip"], model_name):
                     synced_nodes.append(node)
+                elif sync_from_server_to_node(node, files_to_sync, force_update=update):
+                    synced_nodes.append(node)
+                else:
+                    print(f"      [*] Falling back to direct Ollama API pull on {node['name']} ({node['ip']})...")
+                    if pull_model_from_api(node["ip"], node["name"], model_name, is_fallback=True):
+                        synced_nodes.append(node)
         else:
             print(f"[!] Local model files not found in {MODELS_DIR}.")
     elif source_node:
@@ -294,10 +327,14 @@ def distribute_model(model_name, update=False, only_installed=False):
         if other_nodes:
             print(f"\n[2/3] Distributing '{model_name}' over LAN from {source_node['name']} to remaining nodes...")
             for target in other_nodes:
-                if (not update and is_model_installed(target["ip"], model_name)) or sync_between_nodes(
-                    source_node, target, force_update=update
-                ):
+                if not update and is_model_installed(target["ip"], model_name):
                     synced_nodes.append(target)
+                elif sync_between_nodes(source_node, target, force_update=update):
+                    synced_nodes.append(target)
+                else:
+                    print(f"      [*] Falling back to direct Ollama API pull on {target['name']} ({target['ip']})...")
+                    if pull_model_from_api(target["ip"], target["name"], model_name, is_fallback=True):
+                        synced_nodes.append(target)
 
     # 5. Register in LiteLLM
     if synced_nodes:

@@ -149,6 +149,7 @@ Toda la administración del clúster se hace desde un único comando:
 ./llmctl models rm all qwen3.6:latest                 # borrar modelos viejos y liberar disco
 
 # Utilidades
+./llmctl server update-ollama [--model qwen4:latest]  # instalar/actualizar caché local de Ollama en el servidor para rsync por LAN
 ./llmctl sync                                         # forzar sincronización inmediata en caliente
 ./llmctl wake all                                     # despertar nodos por Wake-on-LAN
 ./llmctl warm --daemon                                # mantener el modelo caliente en memoria

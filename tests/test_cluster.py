@@ -245,6 +245,7 @@ class TestModelUpdateAndDistribute(unittest.TestCase):
             mock.patch.object(dist, "load_nodes", return_value=nodes),
             mock.patch.object(dist, "resolve_ip", side_effect=lambda n: n["ip"]),
             mock.patch.object(dist, "is_model_installed", side_effect=lambda ip, m: installed_map.get(ip, False)),
+            mock.patch.object(dist, "is_ollama_running", return_value=False),
             mock.patch.object(dist, "sync_between_nodes", return_value=False) as mock_sync,
             mock.patch.object(dist, "pull_model_from_api", return_value=True) as mock_pull,
             mock.patch.object(dist, "register_model_in_litellm") as mock_reg,
@@ -254,6 +255,34 @@ class TestModelUpdateAndDistribute(unittest.TestCase):
         self.assertEqual([n["name"] for n in synced], ["mat1", "mat5"])
         mock_sync.assert_called_once()
         mock_pull.assert_called_once_with("10.0.0.5", "mat5", "qwen4:latest", is_fallback=True)
+        mock_reg.assert_called_once()
+
+    def test_distribute_prefers_central_server_cache_when_ollama_is_running_locally(self):
+        nodes = [
+            {"name": "mat1", "ip": "10.0.0.1"},
+            {"name": "mat5", "ip": "10.0.0.5"},
+        ]
+        installed_map = {"127.0.0.1": False, "10.0.0.1": True, "10.0.0.5": False}
+
+        with (
+            mock.patch.object(dist, "load_nodes", return_value=nodes),
+            mock.patch.object(dist, "resolve_ip", side_effect=lambda n: n["ip"]),
+            mock.patch.object(dist, "is_model_installed", side_effect=lambda ip, m: installed_map.get(ip, False)),
+            mock.patch.object(dist, "is_ollama_running", return_value=True),
+            mock.patch.object(dist, "pull_model_from_api", return_value=True) as mock_pull,
+            mock.patch.object(dist, "find_model_files", return_value=["manifests/m", "blobs/b1"]),
+            mock.patch.object(dist, "sync_from_server_to_node", return_value=True) as mock_server_sync,
+            mock.patch.object(dist, "register_model_in_litellm") as mock_reg,
+        ):
+            synced = dist.distribute_model("qwen4:latest", update=False, only_installed=False)
+
+        self.assertEqual([n["name"] for n in synced], ["mat1", "mat5"])
+        mock_pull.assert_called_once_with("127.0.0.1", "Local Server", "qwen4:latest")
+        mock_server_sync.assert_called_once_with(
+            {"name": "mat5", "ip": "10.0.0.5"},
+            ["manifests/m", "blobs/b1"],
+            force_update=False,
+        )
         mock_reg.assert_called_once()
 
 

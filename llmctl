@@ -690,6 +690,9 @@ def _provision_single_host(paramiko, ip, username, password, model_to_pull, forc
             for line in gpu_log.splitlines():
                 print(f"      {line.strip()[-110:]}")
 
+        # 6b. Configure SSH key + rsync + minimal sudoers for LAN model distribution
+        _configure_lan_rsync_on_host(client, username, password)
+
         # 7. Start model pull in the background if checks passed
         if pull_allowed and model_to_pull:
             print(f"  [*] Starting background pull of '{model_to_pull}' (log at /tmp/ollama_pull.log)...")
@@ -1111,6 +1114,107 @@ def cmd_models_rm(args):
     cluster.sync_nodes(wake_offline=False, quiet=False)
 
 
+def _ensure_local_ssh_pubkey():
+    """Return the central server's SSH public key, generating an ed25519 keypair if none exists."""
+    ssh_dir = os.path.expanduser("~/.ssh")
+    for name in ("id_ed25519.pub", "id_rsa.pub"):
+        pub_path = os.path.join(ssh_dir, name)
+        if os.path.isfile(pub_path):
+            with open(pub_path, "r", encoding="utf-8") as f:
+                key = f.read().strip()
+            if key:
+                return key
+
+    os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+    priv_path = os.path.join(ssh_dir, "id_ed25519")
+    res = subprocess.run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", priv_path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    pub_path = priv_path + ".pub"
+    if res.returncode == 0 and os.path.isfile(pub_path):
+        print(f"  [+] Generated central server SSH key: {pub_path}")
+        with open(pub_path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    return None
+
+
+def _configure_lan_rsync_on_host(client, username, password):
+    """Authorize the central server SSH key and configure minimal sudoers for LAN rsync."""
+    pubkey = _ensure_local_ssh_pubkey()
+    if pubkey:
+        quoted_key = shlex.quote(pubkey)
+        key_cmd = (
+            "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && "
+            "chmod 600 ~/.ssh/authorized_keys && "
+            f"(grep -qxF {quoted_key} ~/.ssh/authorized_keys || printf '%s\\n' {quoted_key} >> ~/.ssh/authorized_keys)"
+        )
+        _, rc = _ssh_run(client, key_cmd, timeout=15)
+        if rc == 0:
+            print("  [+] Central server SSH key authorized for LAN sync.")
+
+    rsync_install_cmd = (
+        "command -v rsync >/dev/null 2>&1 || "
+        "(command -v apt-get >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rsync) || "
+        "(command -v dnf >/dev/null 2>&1 && dnf install -y -q rsync) || true"
+    )
+    _ssh_run_sudo(client, password, rsync_install_cmd, timeout=120)
+
+    sudoers_cmd = (
+        f"RSYNC_BIN=$(command -v rsync || echo /usr/bin/rsync); "
+        f"CHOWN_BIN=$(command -v chown || echo /bin/chown); "
+        f"TMP=$(mktemp); "
+        f"printf '%s ALL=(root) NOPASSWD: %s *, %s -R ollama\\:ollama /usr/share/ollama/.ollama/models/\\n' "
+        f"{shlex.quote(username)} \"$RSYNC_BIN\" \"$CHOWN_BIN\" > \"$TMP\" && "
+        f"visudo -cf \"$TMP\" >/dev/null 2>&1 && "
+        f"install -m 0440 \"$TMP\" /etc/sudoers.d/ollama-lan-sync && rm -f \"$TMP\""
+    )
+    _, rc = _ssh_run_sudo(client, password, sudoers_cmd, timeout=20)
+    if rc == 0:
+        print("  [+] Configured passwordless sudo for LAN model rsync (/etc/sudoers.d/ollama-lan-sync).")
+
+
+def cmd_server_update_ollama(args):
+    """Install or update Ollama on the central server as a local-only model cache."""
+    print("[*] Installing/updating Ollama on the central server (local cache mode)...")
+    res = subprocess.run(
+        "curl -fsSL https://ollama.com/install.sh | sh",
+        shell=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        print("[!] Failed to install/update Ollama on the central server.")
+        sys.exit(res.returncode)
+
+    dropin_content = "[Service]\nEnvironment=\"OLLAMA_HOST=127.0.0.1:11434\"\n"
+    setup_cmd = (
+        "sudo mkdir -p /etc/systemd/system/ollama.service.d && "
+        f"printf {shlex.quote(dropin_content)} | sudo tee /etc/systemd/system/ollama.service.d/cache-only.conf >/dev/null && "
+        "sudo systemctl daemon-reload && "
+        "sudo systemctl enable --now ollama && "
+        "sudo systemctl restart ollama"
+    )
+    res_svc = subprocess.run(setup_cmd, shell=True, check=False)
+    if res_svc.returncode != 0:
+        print("[!] Failed to configure/start ollama.service on the central server.")
+        sys.exit(res_svc.returncode)
+
+    ver = subprocess.run(["ollama", "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if ver.returncode == 0 and ver.stdout.strip():
+        print(f"[+] Central server Ollama ready: {ver.stdout.strip()} (bound to 127.0.0.1:11434 only)")
+    else:
+        print("[+] Central server Ollama ready (bound to 127.0.0.1:11434 only).")
+
+    _ensure_local_ssh_pubkey()
+
+    if getattr(args, "model", None):
+        print(f"[*] Pulling '{args.model}' into the central server cache...")
+        subprocess.run(["ollama", "pull", args.model], check=False)
+
+
 def cmd_warm(args):
     cmd = [sys.executable, os.path.join(cluster.BASE_DIR, "keep_warm_nodes.py")]
     if args.daemon:
@@ -1246,6 +1350,20 @@ def build_parser():
     sp_mr.add_argument("target", help="Node name or 'all'")
     sp_mr.add_argument("model", help="Exact Ollama model name to delete")
     sp_mr.set_defaults(func=cmd_models_rm)
+
+    # server
+    sp_server = sub.add_parser("server", help="Manage the central server local cache")
+    sub_server = sp_server.add_subparsers(dest="server_cmd", required=True)
+
+    sp_suo = sub_server.add_parser(
+        "update-ollama",
+        help="Install/update Ollama on the central server as a local-only model cache (127.0.0.1)",
+    )
+    sp_suo.add_argument(
+        "--model",
+        help="Optional Ollama model to pull/update in the central cache immediately",
+    )
+    sp_suo.set_defaults(func=cmd_server_update_ollama)
 
     # warm
     sp_warm = sub.add_parser("warm", help="Keep the model loaded in RAM/VRAM")

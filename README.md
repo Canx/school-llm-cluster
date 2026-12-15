@@ -149,6 +149,7 @@ All cluster operations are handled through a single CLI:
 ./llmctl models rm all qwen3.6:latest                 # delete old models to free disk space
 
 # Utilities
+./llmctl server update-ollama [--model qwen4:latest]  # install/update local-only Ollama cache on central server for fast LAN rsync
 ./llmctl sync                                         # force an immediate hot sync
 ./llmctl wake all                                     # wake nodes via Wake-on-LAN
 ./llmctl warm --daemon                                # keep the model warm in memory

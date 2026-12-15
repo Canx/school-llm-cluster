@@ -169,7 +169,8 @@ def sync_from_server_to_node(node, files_to_sync, force_update=False):
         rsync_flags = ["-avP"] if force_update else ["-avP", "--size-only"]
         rsync_cmd = [
             "rsync", *rsync_flags,
-            "--rsync-path=sudo rsync",
+            "-e", "ssh -o StrictHostKeyChecking=no -o BatchMode=yes",
+            "--rsync-path=sudo -n rsync",
             f"--files-from={tmp_list_path}",
             f"{MODELS_DIR}/",
             f"{REMOTE_USER}@{ip}:{MODELS_DIR}/",
@@ -182,7 +183,7 @@ def sync_from_server_to_node(node, files_to_sync, force_update=False):
         chown_cmd = [
             "ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
             f"{REMOTE_USER}@{ip}",
-            f"sudo chown -R ollama:ollama {MODELS_DIR}/",
+            f"sudo -n chown -R ollama:ollama {MODELS_DIR}/",
         ]
         subprocess.run(chown_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(f"      [+] {name}: Sync completed.")
@@ -285,11 +286,18 @@ def distribute_model(model_name, update=False, only_installed=False):
             print("\n[*] Model is already available locally on the server.")
             source_is_local = True
         else:
-            for node in active_nodes:
-                if is_model_installed(node["ip"], model_name):
-                    print(f"\n[*] Model '{model_name}' is already installed on {node['name']} ({node['ip']}).")
-                    source_node = node
-                    break
+            missing_nodes = [n for n in active_nodes if not is_model_installed(n["ip"], model_name)]
+            if missing_nodes and is_ollama_running("127.0.0.1"):
+                print("\n[*] Central server Ollama cache is running; pulling once locally for LAN distribution...")
+                if pull_model_from_api("127.0.0.1", "Local Server", model_name):
+                    source_is_local = True
+
+            if not source_is_local:
+                for node in active_nodes:
+                    if is_model_installed(node["ip"], model_name):
+                        print(f"\n[*] Model '{model_name}' is already installed on {node['name']} ({node['ip']}).")
+                        source_node = node
+                        break
 
         # 3. If not found anywhere, download it once from the Internet
         if not source_is_local and not source_node:

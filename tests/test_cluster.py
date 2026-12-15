@@ -1,11 +1,28 @@
+import importlib.machinery
+import importlib.util
 import json
 import os
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO_ROOT)
+import distribute_model as dist
 import update_nodes_ip as cluster
+
+
+def _load_llmctl():
+    loader = importlib.machinery.SourceFileLoader("llmctl_mod", os.path.join(REPO_ROOT, "llmctl"))
+    spec = importlib.util.spec_from_loader("llmctl_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+llmctl = _load_llmctl()
 
 
 class TestClusterConfigReload(unittest.TestCase):
@@ -103,6 +120,119 @@ class TestModelSpecsAndDeployments(unittest.TestCase):
             self.assertEqual(len(saved), 2)
             self.assertEqual(saved[0]["mac"], "aa:bb:cc:dd:ee:01")
             self.assertEqual(saved[1]["mdns"], "lab2.local")
+
+
+class TestModelUpdateAndDistribute(unittest.TestCase):
+    def test_model_matches_handles_latest_alias(self):
+        self.assertTrue(dist.model_matches(["qwen4:latest"], "qwen4:latest"))
+        self.assertTrue(dist.model_matches(["qwen4:latest"], "qwen4"))
+        self.assertTrue(dist.model_matches(["qwen4"], "qwen4:latest"))
+        self.assertFalse(dist.model_matches(["qwen3:8b"], "qwen4:latest"))
+        self.assertFalse(dist.model_matches([], "qwen4:latest"))
+
+    def test_distribute_update_only_installed_pulls_once_and_replicates_to_matching_nodes(self):
+        nodes = [
+            {"name": "gpu1", "ip": "10.0.0.1"},
+            {"name": "gpu2", "ip": "10.0.0.2"},
+            {"name": "lite1", "ip": "10.0.0.3"},
+        ]
+        installed_map = {
+            "10.0.0.1": True,
+            "10.0.0.2": True,
+            "10.0.0.3": False,
+        }
+
+        with (
+            mock.patch.object(dist, "load_nodes", return_value=nodes),
+            mock.patch.object(dist, "resolve_ip", side_effect=lambda n: n["ip"]),
+            mock.patch.object(dist, "is_model_installed", side_effect=lambda ip, m: installed_map.get(ip, False)),
+            mock.patch.object(dist, "is_ollama_running", return_value=False),
+            mock.patch.object(dist, "pull_model_from_api", return_value=True) as mock_pull,
+            mock.patch.object(dist, "sync_between_nodes", return_value=True) as mock_sync,
+            mock.patch.object(dist, "register_model_in_litellm") as mock_reg,
+        ):
+            synced = dist.distribute_model("qwen4:latest", update=True, only_installed=True)
+
+        self.assertEqual([n["name"] for n in synced], ["gpu1", "gpu2"])
+        mock_pull.assert_called_once_with("10.0.0.1", "gpu1", "qwen4:latest")
+        mock_sync.assert_called_once_with(
+            {"name": "gpu1", "ip": "10.0.0.1"},
+            {"name": "gpu2", "ip": "10.0.0.2"},
+            force_update=True,
+        )
+        mock_reg.assert_called_once()
+
+    def test_llmctl_models_pull_only_installed_skips_nodes_without_model(self):
+        nodes = [
+            {"name": "gpu1", "ip": "10.0.0.1"},
+            {"name": "lite1", "ip": "10.0.0.3"},
+        ]
+        models_by_ip = {
+            "10.0.0.1": ["qwen4:latest"],
+            "10.0.0.3": ["qwen3:8b"],
+        }
+        args = types.SimpleNamespace(target="all", model="qwen4:latest", only_installed=True)
+
+        with (
+            mock.patch.object(llmctl, "_select_nodes", return_value=nodes),
+            mock.patch.object(llmctl.cluster, "resolve_ip", side_effect=lambda n: n["ip"]),
+            mock.patch.object(llmctl.cluster, "get_ollama_models", side_effect=lambda ip: models_by_ip[ip]),
+            mock.patch.object(llmctl, "_pull_model_on_node", return_value=True) as mock_pull,
+            mock.patch.object(llmctl.cluster, "sync_nodes") as mock_sync,
+        ):
+            llmctl.cmd_models_pull(args)
+
+        mock_pull.assert_called_once_with("gpu1", "10.0.0.1", "qwen4:latest")
+        mock_sync.assert_called_once_with(wake_offline=False, quiet=False)
+
+    def test_llmctl_models_update_direct_all_models(self):
+        nodes = [
+            {"name": "gpu1", "ip": "10.0.0.1"},
+            {"name": "lite1", "ip": "10.0.0.3"},
+        ]
+        models_by_ip = {
+            "10.0.0.1": ["qwen4:latest", "qwen3:8b"],
+            "10.0.0.3": ["qwen3:8b"],
+        }
+        args = types.SimpleNamespace(target="all", model=None, lan=False)
+
+        with (
+            mock.patch.object(llmctl, "_select_nodes", return_value=nodes),
+            mock.patch.object(llmctl.cluster, "resolve_ip", side_effect=lambda n: n["ip"]),
+            mock.patch.object(llmctl.cluster, "get_ollama_models", side_effect=lambda ip: models_by_ip[ip]),
+            mock.patch.object(llmctl, "_pull_model_on_node", return_value=True) as mock_pull,
+            mock.patch.object(llmctl.cluster, "sync_nodes") as mock_sync,
+        ):
+            llmctl.cmd_models_update(args)
+
+        self.assertEqual(
+            mock_pull.call_args_list,
+            [
+                mock.call("gpu1", "10.0.0.1", "qwen4:latest"),
+                mock.call("gpu1", "10.0.0.1", "qwen3:8b"),
+                mock.call("lite1", "10.0.0.3", "qwen3:8b"),
+            ],
+        )
+        mock_sync.assert_called_once_with(wake_offline=False, quiet=False)
+
+    def test_llmctl_models_update_lan_delegates_to_distribute(self):
+        args = types.SimpleNamespace(target="all", model="qwen4:latest", lan=True)
+        with (
+            mock.patch.object(llmctl, "_select_nodes", return_value=[]),
+            mock.patch.object(llmctl.subprocess, "run") as mock_run,
+        ):
+            llmctl.cmd_models_update(args)
+
+        mock_run.assert_called_once_with(
+            [
+                sys.executable,
+                os.path.join(llmctl.cluster.BASE_DIR, "distribute_model.py"),
+                "qwen4:latest",
+                "--update",
+                "--only-installed",
+            ],
+            check=False,
+        )
 
 
 if __name__ == "__main__":

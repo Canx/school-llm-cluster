@@ -963,33 +963,124 @@ def _select_nodes(target_name):
     return matched
 
 
+def _model_matches_installed(installed_models, model_name):
+    if not installed_models:
+        return False
+    if model_name in installed_models:
+        return True
+    if ":" not in model_name and f"{model_name}:latest" in installed_models:
+        return True
+    if model_name.endswith(":latest") and model_name[:-7] in installed_models:
+        return True
+    return False
+
+
+def _pull_model_on_node(node_name, ip, model_name):
+    payload = json.dumps({"name": model_name, "stream": False}).encode("utf-8")
+    print(f"[*] Pulling '{model_name}' on {node_name} ({ip})...")
+    req = urllib.request.Request(
+        f"http://{ip}:11434/api/pull",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3600):
+            print(f"[+] {node_name}: '{model_name}' up to date.")
+            return True
+    except Exception as e:
+        print(f"[!] {node_name}: pull error for '{model_name}' ({e})")
+        return False
+
+
 def cmd_models_pull(args):
     nodes = _select_nodes(args.target)
-    payload = json.dumps({"name": args.model, "stream": False}).encode("utf-8")
+    only_installed = getattr(args, "only_installed", False)
     for n in nodes:
         ip = cluster.resolve_ip(n)
         if not ip:
             print(f"[-] {n['name']}: offline or unreachable.")
             continue
-        print(f"[*] Pulling '{args.model}' on {n['name']} ({ip})...")
-        req = urllib.request.Request(
-            f"http://{ip}:11434/api/pull",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=3600):
-                print(f"[+] {n['name']}: pull completed successfully.")
-        except Exception as e:
-            print(f"[!] {n['name']}: pull error ({e})")
+        if only_installed:
+            installed = cluster.get_ollama_models(ip)
+            if not _model_matches_installed(installed, args.model):
+                print(f"[~] {n['name']}: skipped ('{args.model}' not installed).")
+                continue
+        _pull_model_on_node(n["name"], ip, args.model)
     cluster.sync_nodes(wake_offline=False, quiet=False)
 
 
 def cmd_models_distribute(args):
-    subprocess.run(
-        [sys.executable, os.path.join(cluster.BASE_DIR, "distribute_model.py"), args.model],
-        check=False,
-    )
+    cmd = [sys.executable, os.path.join(cluster.BASE_DIR, "distribute_model.py"), args.model]
+    if getattr(args, "update", False):
+        cmd.append("--update")
+    if getattr(args, "only_installed", False):
+        cmd.append("--only-installed")
+    subprocess.run(cmd, check=False)
+
+
+def cmd_models_update(args):
+    nodes = _select_nodes(getattr(args, "target", "all"))
+    model_filter = getattr(args, "model", None)
+    use_lan = getattr(args, "lan", False)
+
+    if use_lan:
+        if model_filter:
+            models_to_update = [model_filter]
+        else:
+            seen = []
+            for n in nodes:
+                ip = cluster.resolve_ip(n)
+                if not ip:
+                    print(f"[-] {n['name']}: offline or unreachable.")
+                    continue
+                for m in (cluster.get_ollama_models(ip) or []):
+                    if m not in seen:
+                        seen.append(m)
+            models_to_update = seen
+            if not models_to_update:
+                print("[*] No installed models found on active nodes.")
+                return
+
+        for m in models_to_update:
+            subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(cluster.BASE_DIR, "distribute_model.py"),
+                    m,
+                    "--update",
+                    "--only-installed",
+                ],
+                check=False,
+            )
+        return
+
+    updated_any = False
+    for n in nodes:
+        ip = cluster.resolve_ip(n)
+        if not ip:
+            print(f"[-] {n['name']}: offline or unreachable.")
+            continue
+        installed = cluster.get_ollama_models(ip)
+        if installed is None:
+            print(f"[-] {n['name']}: Ollama API unreachable at {ip}:11434.")
+            continue
+        if model_filter:
+            if not _model_matches_installed(installed, model_filter):
+                print(f"[~] {n['name']}: skipped ('{model_filter}' not installed).")
+                continue
+            targets = [model_filter]
+        else:
+            targets = installed
+            if not targets:
+                print(f"[~] {n['name']}: no models installed.")
+                continue
+
+        for m in targets:
+            if _pull_model_on_node(n["name"], ip, m):
+                updated_any = True
+
+    if updated_any:
+        cluster.sync_nodes(wake_offline=False, quiet=False)
 
 
 def cmd_models_rm(args):
@@ -1113,11 +1204,43 @@ def build_parser():
     sp_mp = sub_models.add_parser("pull", help="Pull a model on one or all nodes")
     sp_mp.add_argument("target", help="Node name or 'all'")
     sp_mp.add_argument("model", help="Ollama model name")
+    sp_mp.add_argument(
+        "--only-installed",
+        action="store_true",
+        help="Only pull on nodes that already have this model installed",
+    )
     sp_mp.set_defaults(func=cmd_models_pull)
 
     sp_md = sub_models.add_parser("distribute", help="Download once from the Internet and replicate over LAN")
     sp_md.add_argument("model", help="Ollama model name")
+    sp_md.add_argument(
+        "--update",
+        action="store_true",
+        help="Force a fresh pull from the Internet even if already installed, then replicate updated layers over LAN",
+    )
+    sp_md.add_argument(
+        "--only-installed",
+        action="store_true",
+        help="Only replicate to nodes that already have this model installed",
+    )
     sp_md.set_defaults(func=cmd_models_distribute)
+
+    sp_mup = sub_models.add_parser(
+        "update",
+        help="Update installed model(s) only on nodes that already have them",
+    )
+    sp_mup.add_argument("model", nargs="?", help="Specific Ollama model to update (default: all installed models)")
+    sp_mup.add_argument(
+        "--lan",
+        action="store_true",
+        help="Download once from the Internet and replicate updated layers over LAN via rsync",
+    )
+    sp_mup.add_argument(
+        "--target",
+        default="all",
+        help="Node name or 'all' (default: all; ignored with --lan when a specific model is given)",
+    )
+    sp_mup.set_defaults(func=cmd_models_update)
 
     sp_mr = sub_models.add_parser("rm", help="Delete an Ollama model on one or all nodes")
     sp_mr.add_argument("target", help="Node name or 'all'")

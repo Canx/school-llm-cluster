@@ -144,7 +144,8 @@ Toda la administración del clúster se hace desde un único comando:
 ./llmctl models drop qwen-lite                        # retirar perfil sin borrarlo de los PCs
 ./llmctl models use --all                             # exponer todos los modelos instalados
 ./llmctl models distribute qwen4:latest               # descargar 1 vez de Internet y copiar por LAN
-./llmctl models pull all qwen3:8b                     # descargar en todos los nodos activos
+./llmctl models update [qwen4:latest] [--lan]         # actualizar modelos solo en nodos que ya los tienen
+./llmctl models pull all qwen3:8b [--only-installed]  # descargar en todos los nodos activos (o solo donde exista)
 ./llmctl models rm all qwen3.6:latest                 # borrar modelos viejos y liberar disco
 
 # Utilidades

@@ -144,7 +144,8 @@ All cluster operations are handled through a single CLI:
 ./llmctl models drop qwen-lite                        # remove profile without deleting files on PCs
 ./llmctl models use --all                             # expose all installed models
 ./llmctl models distribute qwen4:latest               # download once from the Internet and copy over LAN
-./llmctl models pull all qwen3:8b                     # pull a model on all active nodes
+./llmctl models update [qwen4:latest] [--lan]         # update installed model(s) only on nodes that already have them
+./llmctl models pull all qwen3:8b [--only-installed]  # pull a model on all active nodes (or only where installed)
 ./llmctl models rm all qwen3.6:latest                 # delete old models to free disk space
 
 # Utilities

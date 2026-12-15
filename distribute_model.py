@@ -4,17 +4,40 @@ import os
 import glob
 import json
 import socket
+import argparse
 import tempfile
 import subprocess
 import urllib.request
 import urllib.error
 
 # Reuse node definitions and dynamic resolution from update_nodes_ip
-from update_nodes_ip import NODES, SSH_USER, resolve_ip, send_wol, BASE_DIR, CONFIG_FILE, COMPOSE_FILE
+from update_nodes_ip import load_nodes, SSH_USER, resolve_ip, send_wol, BASE_DIR, CONFIG_FILE, COMPOSE_FILE
 
 LOCAL_OLLAMA_URL = "http://127.0.0.1:11434"
 MODELS_DIR = "/usr/share/ollama/.ollama/models"
 REMOTE_USER = SSH_USER
+
+
+def model_matches(installed_models, model_name):
+    """Return True if model_name matches an entry in installed_models (handling :latest)."""
+    if not installed_models:
+        return False
+    if model_name in installed_models:
+        return True
+    if ":" not in model_name and f"{model_name}:latest" in installed_models:
+        return True
+    if model_name.endswith(":latest") and model_name[:-7] in installed_models:
+        return True
+    return False
+
+
+def is_ollama_running(host_ip):
+    """Return True if an Ollama server responds on host_ip:11434."""
+    try:
+        with urllib.request.urlopen(f"http://{host_ip}:11434/api/tags", timeout=2):
+            return True
+    except Exception:
+        return False
 
 
 def is_model_installed(host_ip, model_name):
@@ -23,13 +46,7 @@ def is_model_installed(host_ip, model_name):
         with urllib.request.urlopen(f"http://{host_ip}:11434/api/tags", timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             installed = [m.get("name") for m in data.get("models", [])]
-            if model_name in installed:
-                return True
-            if ":" not in model_name and f"{model_name}:latest" in installed:
-                return True
-            if model_name.endswith(":latest") and model_name[:-7] in installed:
-                return True
-            return False
+            return model_matches(installed, model_name)
     except Exception:
         return False
 
@@ -119,7 +136,7 @@ def find_model_files(model_name):
     return files_to_sync
 
 
-def sync_from_server_to_node(node, files_to_sync):
+def sync_from_server_to_node(node, files_to_sync, force_update=False):
     """Sync model files from the local server to a remote node over LAN."""
     name = node["name"]
     ip = node["ip"]
@@ -130,8 +147,9 @@ def sync_from_server_to_node(node, files_to_sync):
         tmp_list_path = tmp_f.name
 
     try:
+        rsync_flags = ["-avP"] if force_update else ["-avP", "--size-only"]
         rsync_cmd = [
-            "rsync", "-avP", "--size-only",
+            "rsync", *rsync_flags,
             "--rsync-path=sudo rsync",
             f"--files-from={tmp_list_path}",
             f"{MODELS_DIR}/",
@@ -158,14 +176,15 @@ def sync_from_server_to_node(node, files_to_sync):
             os.remove(tmp_list_path)
 
 
-def sync_between_nodes(source_node, target_node):
+def sync_between_nodes(source_node, target_node, force_update=False):
     """Replicate models between cluster nodes using rsync over LAN."""
     s_ip = source_node["ip"]
     t_ip = target_node["ip"]
     print(f"  [*] Replicating over LAN from {source_node['name']} to {target_node['name']} ({t_ip})...")
+    size_flag = "" if force_update else "--size-only "
     rsync_cmd = (
         f"ssh -o BatchMode=yes {REMOTE_USER}@{t_ip} "
-        f"\"sudo rsync -avP --size-only {REMOTE_USER}@{s_ip}:{MODELS_DIR}/ {MODELS_DIR}/ && "
+        f"\"sudo rsync -avP {size_flag}{REMOTE_USER}@{s_ip}:{MODELS_DIR}/ {MODELS_DIR}/ && "
         f"sudo chown -R ollama:ollama {MODELS_DIR}/\""
     )
     res = subprocess.run(rsync_cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -185,20 +204,12 @@ def register_model_in_litellm(model_name, synced_nodes):
         print(f"[!] Error updating LiteLLM: {e}")
 
 
-def main():
-    if len(sys.argv) > 1:
-        model_name = sys.argv[1].strip()
-    else:
-        model_name = input("Model name to distribute (e.g. qwen4:latest, llama3.1:8b): ").strip()
-
-    if not model_name:
-        print("[!] No model name specified.")
-        sys.exit(1)
-
+def distribute_model(model_name, update=False, only_installed=False):
+    """Download/update a model once from the Internet and replicate it over LAN."""
     # 1. Detect active nodes on the network
     print("\n[+] Detecting active nodes in the cluster...")
     active_nodes = []
-    for node in NODES:
+    for node in load_nodes():
         ip = resolve_ip(node)
         if not ip:
             mac = node.get("mac")
@@ -213,37 +224,56 @@ def main():
 
     if not active_nodes:
         print("\n[!] No remote nodes are currently online.")
-        sys.exit(0)
+        return []
 
-    # 2. Check whether any node or the local server already has the model
+    if only_installed:
+        eligible_nodes = [n for n in active_nodes if is_model_installed(n["ip"], model_name)]
+        skipped = [n["name"] for n in active_nodes if n not in eligible_nodes]
+        if skipped:
+            print(f"[*] Skipping nodes without '{model_name}': {', '.join(skipped)}")
+        active_nodes = eligible_nodes
+        if not active_nodes:
+            print(f"\n[*] No active nodes currently have '{model_name}' installed.")
+            return []
+
+    # 2. Pick or refresh the source copy
     source_node = None
-    if is_model_installed("127.0.0.1", model_name):
-        print("\n[*] Model is already available locally on the server.")
-        source_is_local = True
-    else:
-        source_is_local = False
-        for node in active_nodes:
-            if is_model_installed(node["ip"], model_name):
-                print(f"\n[*] Model '{model_name}' is already installed on {node['name']} ({node['ip']}).")
-                source_node = node
-                break
+    source_is_local = False
 
-    # 3. If not found anywhere, download it once from the Internet
-    if not source_is_local and not source_node:
-        # Try on the local server first
-        print("\n[*] Model not downloaded yet. Starting single Internet download...")
-        success = pull_model_from_api("127.0.0.1", "Local Server", model_name)
-        if success:
+    if update:
+        print(f"\n[*] Update mode: forcing fresh pull of '{model_name}' from the Internet...")
+        if is_ollama_running("127.0.0.1") and pull_model_from_api("127.0.0.1", "Local Server", model_name):
             source_is_local = True
         else:
-            # If the local server fails (e.g. older Ollama version), try on the first active node
-            print(f"[*] Trying download on active node {active_nodes[0]['name']} ({active_nodes[0]['ip']})...")
-            success = pull_model_from_api(active_nodes[0]["ip"], active_nodes[0]["name"], model_name)
-            if success:
-                source_node = active_nodes[0]
+            first_node = active_nodes[0]
+            if pull_model_from_api(first_node["ip"], first_node["name"], model_name):
+                source_node = first_node
             else:
-                print(f"[!] Could not download '{model_name}' on any node.")
-                sys.exit(1)
+                print(f"[!] Could not update '{model_name}' on any node.")
+                return []
+    else:
+        if is_model_installed("127.0.0.1", model_name):
+            print("\n[*] Model is already available locally on the server.")
+            source_is_local = True
+        else:
+            for node in active_nodes:
+                if is_model_installed(node["ip"], model_name):
+                    print(f"\n[*] Model '{model_name}' is already installed on {node['name']} ({node['ip']}).")
+                    source_node = node
+                    break
+
+        # 3. If not found anywhere, download it once from the Internet
+        if not source_is_local and not source_node:
+            print("\n[*] Model not downloaded yet. Starting single Internet download...")
+            if pull_model_from_api("127.0.0.1", "Local Server", model_name):
+                source_is_local = True
+            else:
+                print(f"[*] Trying download on active node {active_nodes[0]['name']} ({active_nodes[0]['ip']})...")
+                if pull_model_from_api(active_nodes[0]["ip"], active_nodes[0]["name"], model_name):
+                    source_node = active_nodes[0]
+                else:
+                    print(f"[!] Could not download '{model_name}' on any node.")
+                    return []
 
     # 4. Replicate over LAN to the remaining active nodes
     synced_nodes = []
@@ -252,7 +282,9 @@ def main():
         if files_to_sync:
             print(f"\n[2/3] Distributing '{model_name}' from the local server to active nodes...")
             for node in active_nodes:
-                if is_model_installed(node["ip"], model_name) or sync_from_server_to_node(node, files_to_sync):
+                if (not update and is_model_installed(node["ip"], model_name)) or sync_from_server_to_node(
+                    node, files_to_sync, force_update=update
+                ):
                     synced_nodes.append(node)
         else:
             print(f"[!] Local model files not found in {MODELS_DIR}.")
@@ -262,7 +294,9 @@ def main():
         if other_nodes:
             print(f"\n[2/3] Distributing '{model_name}' over LAN from {source_node['name']} to remaining nodes...")
             for target in other_nodes:
-                if is_model_installed(target["ip"], model_name) or sync_between_nodes(source_node, target):
+                if (not update and is_model_installed(target["ip"], model_name)) or sync_between_nodes(
+                    source_node, target, force_update=update
+                ):
                     synced_nodes.append(target)
 
     # 5. Register in LiteLLM
@@ -271,6 +305,40 @@ def main():
         print(f"\n[+] Done! Model '{model_name}' is ready and load-balanced on: {[n['name'] for n in synced_nodes]}")
     else:
         print("\n[!] Could not register the model.")
+    return synced_nodes
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        description="Download an Ollama model once from the Internet and replicate it over LAN."
+    )
+    p.add_argument("model", nargs="?", help="Ollama model name (e.g. qwen4:latest, qwen3:8b)")
+    p.add_argument(
+        "--update",
+        action="store_true",
+        help="Force a fresh Internet pull even if already installed, then replicate updated layers over LAN",
+    )
+    p.add_argument(
+        "--only-installed",
+        action="store_true",
+        help="Only target active nodes that already have this model installed",
+    )
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
+    model_name = args.model.strip() if args.model else input(
+        "Model name to distribute (e.g. qwen4:latest, llama3.1:8b): "
+    ).strip()
+
+    if not model_name:
+        print("[!] No model name specified.")
+        sys.exit(1)
+
+    synced = distribute_model(model_name, update=args.update, only_installed=args.only_installed)
+    if not synced and not args.only_installed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

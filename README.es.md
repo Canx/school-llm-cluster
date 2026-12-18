@@ -4,6 +4,8 @@
 
 Solución lista para desplegar en un servidor del centro que convierte los ordenadores disponibles de aulas, departamentos o seminarios en un **servicio de Inteligencia Artificial privado, gratuito y centralizado**, compatible con la API estándar de OpenAI.
 
+📖 **¿Buscas la guía completa?** Consulta el [manual abierto para centros educativos](https://canx.github.io/school-llm-cluster/) (o [en este repositorio](docs/index.md)) sobre hardware, red, casos de uso, RGPD y mantenimiento.
+
 ---
 
 ## ¿Por qué montar un servidor LiteLLM en un centro?

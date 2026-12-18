@@ -20,6 +20,9 @@ ENV/
 *.log
 /tmp/
 
+# MkDocs build output
+site/
+
 # OS / Editor files
 .DS_Store
 .idea/

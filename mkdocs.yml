@@ -1,0 +1,61 @@
+site_name: IA Local para Centros Educativos
+site_description: Guía práctica para montar, gestionar y aprovechar un clúster de IA local en un centro educativo con school-llm-cluster (LiteLLM + Ollama).
+site_url: https://canx.github.io/school-llm-cluster/
+repo_url: https://github.com/Canx/school-llm-cluster
+repo_name: Canx/school-llm-cluster
+edit_uri: edit/main/docs/
+
+copyright: Documentación bajo licencia CC BY-NC-SA 4.0 · Código bajo licencia MIT
+
+theme:
+  name: material
+  language: es
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Cambiar a modo oscuro
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Cambiar a modo claro
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Inicio: index.md
+  - 1. Por qué IA local en un centro: 01-por-que-ia-local.md
+  - 2. Hardware y red real: 02-hardware-y-red.md
+  - 3. Arquitectura del clúster: 03-arquitectura.md
+  - 4. Despliegue paso a paso: 04-despliegue.md
+  - 5. Casos de uso en el instituto: 05-casos-de-uso.md
+  - 6. Claves, cuotas y nube híbrida: 06-gestion-y-nube.md
+  - 7. Gobernanza y RGPD: 07-gobernanza-rgpd.md
+  - 8. Resolución de problemas: 08-problemas.md

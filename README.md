@@ -4,6 +4,8 @@
 
 Turnkey solution ready to deploy on a school server that turns available classroom, lab, or department PCs into a **private, zero-cost, centralized Artificial Intelligence service**, fully compatible with the standard OpenAI API.
 
+📖 **Looking for the full guide?** Read the [open handbook for schools (Spanish)](https://canx.github.io/school-llm-cluster/) (or browse [`docs/`](docs/index.md)) covering hardware, networking, classroom use cases, GDPR, and operations.
+
 ---
 
 ## Why run a LiteLLM cluster in a school?
